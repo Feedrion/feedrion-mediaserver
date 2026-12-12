@@ -243,3 +243,55 @@ Ajouter using System.Collections.Generic en tête de CoreTests.cs puis insérer 
             Assert.Equal(2, state.PendingMovieEvents.Count);
         }
 ```
+
+## Hôtes, administration et livraison
+
+### MS-09 · P2 · Latence et reprise de l’inventaire local
+
+Jellyfin.Plugin.Feedrion/FeedrionSyncService.cs L67–93 et 169–233, Emby.Plugin.Feedrion/FeedrionEntryPoint.cs L137–166 et 245–309. Les callbacks ajoutent des éléments à quatre dictionnaires sans réveiller la boucle. En période calme elle attend au minimum cinq minutes, quinze par défaut. La condition de 30 secondes après expiration de cette attente ne provoque donc pas de vidage périodique à 30 secondes. Un arrêt avant FlushLibrary perd les mutations en mémoire. Les retraits sont transmis à chaque lien sans le filtrage appliqué aux ajouts dans SyncEngine.cs L268–282 et son équivalent films. Un doublon hors sélection peut retirer une copie toujours disponible.
+
+Créer une file commune aux deux hôtes, indexée par identité locale et dernière mutation, avec signal dès le premier changement et regroupement borné. Préserver la cadence de récupération distante quand rien ne change. Ne retirer un événement de la file qu’après persistance réussie. Enregistrer un besoin de rescan lors d’un arrêt interrompu. Pour les retraits, vérifier l’appartenance connue au lien et chercher une autre copie autorisée avant de supprimer la disponibilité. Sur horloge simulée, ajouter puis retirer au milieu d’un cycle de 15 minutes, vérifier un seul traitement dans la fenêtre choisie et aucune fuite d’ID hors périmètre. Mesurer écritures et appels pour 10 000 ajouts.
+
+### MS-10 · P2 · Sélection de la bonne copie
+
+JellyfinAdapter.cs L230–245, 282–284, 392–433 et EmbyAdapter.cs L227 et 392–434. L’index conserve un seul élément par clé. Avec deux copies d’un même titre, la dernière peut être hors sélection et masquer la copie autorisée. Indexer plusieurs candidats, appliquer covers avant choix et départager de façon stable. Invalider les index lors des modifications de bibliothèque sans attendre l’expiration de dix minutes. Vérifier les deux ordres d’insertion, un déplacement de bibliothèque, une copie supprimée et les alias IMDb/TMDB. Ne pas élargir le périmètre en cas d’erreur de résolution.
+
+### MS-11 · P2 · Écran fermé et requêtes tardives
+
+Configuration/configPage.js côté Emby L58, 221, 235–246, 414 et Configuration/configPage.html côté Jellyfin L328, 342–353, 521. La fermeture annule seulement le timer existant. Une réponse retardée peut le réarmer. Un échec est aussi susceptible de remplacer une liste valide par une liste vide. Mutualiser la logique de rafraîchissement dans une source commune livrée dans chaque plugin. Invalider la génération à la fermeture, ignorer toute ancienne réponse, distinguer échec et résultat vide, préserver la sélection non enregistrée. Tester avec horloge virtuelle et promesse terminée après fermeture, puis réouverture et réponse inversée. Ne pas recréer le timer hors écran. Valider le lien d’appairage en HTTPS sur une origine prévue avant affichage, conserver noopener et noreferrer. Garder les sérialisations propres aux deux serveurs.
+
+### MS-12 · P2 · Vérification de compatibilité Emby
+
+scripts/package.py L50–69. La recherche textuelle de System.Text.Json dépend de l’ordre des attributs XML. En inversant simplement Version et Include, la version 10 du projet fictif n’est plus refusée. Le projet livré ici référence bien 8.0.6. Lire le XML, refuser une référence absente ou non résolue, contrôler aussi le graphe réellement résolu et la référence de la DLL livrée. Extraire de même l’ABI Jellyfin et vérifier Controller et Model. Garder le MD5 de compatibilité du catalogue avec les SHA-256 et la signature de publication. Tester le chargement effectif sur Emby .NET 8 avant diffusion.
+
+Fichier proposé tests/test_package.py à lancer depuis la racine avec python -m unittest discover -s tests -p test_package.py. Un sous-cas échoue sur quatre, les trois témoins passent.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from scripts.package import _check_emby_references
+
+
+class EmbyReferences(unittest.TestCase):
+    def test_reference_order(self):
+        for major, accepted in [(8, True), (10, False)]:
+            for reverse in [False, True]:
+                with self.subTest(major=major, reverse=reverse), TemporaryDirectory() as d:
+                    project = Path(d) / "Test.csproj"
+                    attrs = ['Include="System.Text.Json"', f'Version="{major}.0.0"']
+                    if reverse:
+                        attrs.reverse()
+                    project.write_text('<Project><ItemGroup><PackageReference '
+                                       + ' '.join(attrs) + ' /></ItemGroup></Project>')
+                    if accepted:
+                        _check_emby_references(project)
+                    else:
+                        with self.assertRaises(SystemExit):
+                            _check_emby_references(project)
+
+
+if __name__ == "__main__":
+    unittest.main()
+```
