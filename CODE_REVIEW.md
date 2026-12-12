@@ -426,3 +426,100 @@ Ajouter ces membres dans CoreTests.cs avec les auxiliaires existants. Six assert
             Assert.NotNull(saved.LastError);
         }
 ```
+
+### MS-14 · P2 · Coût de la constitution de l’historique
+
+LinkStore.cs L94–110 et Models.cs L80–85. Chaque insertion parcourt la liste déjà remplie et reconstruit les clés des épisodes. Sur des identifiants distincts, le coût des comparaisons croît comme le carré de la taille. La phase d’import L517–530 de SyncEngine.cs fait ce travail sous verrou. Sur le même poste, .NET 10 Release, un passage par taille sans disque ni réseau, en série.
+
+| Épisodes | Durée en ms | Octets alloués cumulés sur le fil |
+|---:|---:|---:|
+| 100 | 1 | 188 808 |
+| 1 000 | 69 | 24 136 440 |
+| 5 000 | 594 | 754 996 960 |
+| 10 000 | 1 716 | 3 108 568 064 |
+| 20 001 | 5 330 | 13 017 180 968 |
+| 20 001 avec prototype indexé | 15 | 7 151 136 |
+
+Le volume cumulé inclut les objets déjà libérés. Il ne représente ni la mémoire résidente ni un pic. Les temps proviennent d’un seul passage par taille, avec échauffement différent. Ils motivent une campagne répétée. L’essai du prototype inclut la conversion finale du résultat en tableau. Aucun changement de production. Pour intégrer après accord, indexer la fusion de l’historique et des événements récents par liaison, en conservant la liste JSON et la dernière référence pour les acquittements. Ne pas reconstruire tout l’index à chaque événement. Préserver les événements apparus pendant une requête. Vérifier la réouverture et les écritures concurrentes avant généralisation aux alias films de MS-07.
+
+### Mesure et prototype reproductibles
+
+Ajouter dans CoreTests.cs. Les deux tests passent séparément. La variable facultative FEEDRION_BENCH_FILE désigne un fichier temporaire de mesures. Le premier vérifie le plafond et le dernier état. Le second compare l’ordre des objets à l’implémentation actuelle sur 1 500 mutations déterministes, puis vérifie l’éviction et les bornes sur 20 001 événements. Le prototype est un auxiliaire de test. Il ne couvre ni les écritures sur disque ni les collisions entre clés de nature différente.
+
+```csharp
+        [Fact]
+        public void Queue_load_preserves_latest_and_respects_bound()
+        {
+            foreach (var size in new[] { 100, 1000, 5000, 10000, 20001 })
+            {
+                var state = new LinkState();
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                var before = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 1; i <= size; i++)
+                    state.Enqueue(new WatchEvent { TvdbSeriesId = 1, TvdbEpisodeId = i });
+                var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                clock.Stop();
+                var track = Environment.GetEnvironmentVariable("FEEDRION_BENCH_FILE");
+                if (!string.IsNullOrEmpty(track))
+                    File.AppendAllText(track, $"{size} {clock.ElapsedMilliseconds} {allocated}\n");
+                Assert.Equal(Math.Min(size, LinkState.MaxPendingEvents), state.PendingEvents.Count);
+                Assert.Equal(size, state.PendingEvents.Last().TvdbEpisodeId);
+                state.Enqueue(new WatchEvent {
+                    TvdbSeriesId = 1, TvdbEpisodeId = size, Type = WatchEvent.Unwatched
+                });
+                Assert.Equal(WatchEvent.Unwatched, state.PendingEvents.Last().Type);
+                Assert.Single(state.PendingEvents, e => e.TvdbEpisodeId == size);
+            }
+        }
+
+        private static WatchEvent[] Indexed(System.Collections.Generic.IEnumerable<WatchEvent> items)
+        {
+            var queue = new System.Collections.Generic.LinkedList<WatchEvent>();
+            var nodes = new System.Collections.Generic.Dictionary<string,
+                System.Collections.Generic.LinkedListNode<WatchEvent>>(StringComparer.Ordinal);
+            foreach (var e in items)
+            {
+                var key = e.EpisodeKey;
+                if (nodes.TryGetValue(key, out var previous)) queue.Remove(previous);
+                nodes[key] = queue.AddLast(e);
+                if (queue.Count <= LinkState.MaxPendingEvents) continue;
+                nodes.Remove(queue.First!.Value.EpisodeKey);
+                queue.RemoveFirst();
+            }
+            return queue.ToArray();
+        }
+
+        [Fact]
+        public void Indexed_queue_matches_reference()
+        {
+            var random = new Random(42);
+            var events = Enumerable.Range(1, 1500).Select(i => new WatchEvent {
+                TvdbSeriesId = i % 3 + 1, TvdbEpisodeId = i % 5 == 0 ? null : random.Next(1, 400),
+                Episode = i % 20, Season = 1,
+                Type = i % 2 == 0 ? WatchEvent.Watched : WatchEvent.Unwatched
+            }).ToArray();
+            var state = new LinkState();
+            foreach (var e in events) state.Enqueue(e);
+            Assert.Equal(state.PendingEvents.ToArray(), Indexed(events));
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            var result = Indexed(Enumerable.Range(1, 20001)
+                .Select(i => new WatchEvent { TvdbSeriesId = 1, TvdbEpisodeId = i }));
+            var bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+            watch.Stop();
+            var track = Environment.GetEnvironmentVariable("FEEDRION_BENCH_FILE");
+            if (!string.IsNullOrEmpty(track))
+                File.AppendAllText(track, $"indexed {watch.ElapsedMilliseconds} {bytes}\n");
+            Assert.Equal(20000, result.Length);
+            Assert.Equal(2, result.First().TvdbEpisodeId);
+            Assert.Equal(20001, result.Last().TvdbEpisodeId);
+        }
+```
+
+### Dépendances et duplication
+
+OSV consulté sur les versions publiques NuGet issues des quatre project.assets.json de la construction, 19 références Jellyfin, 12 Emby, 10 moteur et 12 tests, avec recouvrement. Aucun avis retourné sur ces références. Les versions réellement fournies par les serveurs et les outils Python de rendu restent à contrôler séparément. Pour les sources C#, la comparaison des corps de méthodes reconnus sur une seule ligne de signature avec accolade à la ligne suivante a relevé six groupes identiques d’au moins dix lignes après retrait des espaces en tête et des commentaires isolés. Cette recherche ne couvre pas toutes les formes de C#.
+
+Commencer par mutualiser Lookup et LookupMovie (JellyfinAdapter.cs L258 et 409, EmbyAdapter.cs L256 et 410), la construction d’index et la sélection des candidats de MS-10. Garder la récupération et les conversions d’objets dans les adaptateurs de chaque hôte. Les deux ListLibraryMovies L350–366 se prêtent ensuite à une fonction commune d’indexation. Ne pas fusionner directement les accès SDK derrière Compute malgré leur ressemblance. Vérifier l’équivalence sur les deux hôtes, en particulier les identifiants de bibliothèque et la disparition d’un média.
+
+Le rapport comporte désormais 14 fiches. Ces huit essais xUnit complémentaires produisent six échecs cibles et deux succès. Les 35 tests initiaux, le premier lot de régressions et le contrôle de packaging restent comptés séparément.
