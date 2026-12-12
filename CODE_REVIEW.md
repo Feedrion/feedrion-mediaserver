@@ -158,3 +158,88 @@ Insérer ces membres dans la classe CoreTests existante de tests/Feedrion.MediaS
             Assert.NotNull(new LinkStore(_dir).Get(UserId));
         }
 ```
+
+## Synchronisation inverse et films
+
+### MS-06 · P1 · Curseur avancé malgré une erreur d’écriture
+
+SyncEngine.cs L618–659 et SyncEngine.Movies.cs L261–297. Si MarkPlayed ou MarkMoviePlayed lève une exception, le moteur journalise l’erreur, sauvegarde le curseur suivant et peut afficher une passe réussie. Reproduit avec IOException. À court terme, ne pas acquitter cette page, propager une erreur de synchronisation et rejouer les écritures idempotentes. À terme, distinguer explicitement une absence locale, un refus de périmètre, un élément déjà vu et une erreur transitoire. Prévoir un journal de reprise durable si l’on veut poursuivre les autres pages. Conserver l’anti-écho avant l’écriture, retirer les réservations de cette tentative en cas d’échec certain. Valider sur une page de trois lectures dont la deuxième échoue, puis redémarrer et vérifier les trois états finaux sans renvoi parasite. Le faux serveur actuel consomme la liste dès la lecture, il faudra simuler la pagination par curseur pour ce test de reprise intégral.
+
+### MS-07 · P2 · Même film, nouvelle clé
+
+Models.cs L189–207 et LinkStore.cs L103–110. Le passage d’IMDb seul à IMDb et TheTVDB modifie la clé primaire et conserve deux intentions opposées. Utiliser les alias de MovieIds.AllKeys pour identifier le même film en file, conserver la dernière intention et les identifiants cohérents. Ne pas fusionner automatiquement deux films dont les identifiants de même type se contredisent. Vérifier la réouverture du stockage et le coût sur 20 000 entrées. Le témoin à deux IMDb distincts passe déjà.
+
+### MS-08 · P3 · Compteur incomplet dans la réponse d’administration
+
+LinkView.cs L19 et 39. Un film seul en attente laisse pendingEvents à zéro. Définir ce champ comme total si le contrat le permet. Sinon conserver sa valeur historique et ajouter pendingMovieEvents et pendingTotal, puis adapter le test. Afficher la ventilation et l’âge du plus ancien élément dans les deux pages d’administration. Montrer quand les films sont suspendus après un 404 sans cacher la réussite des épisodes.
+
+### Tests complémentaires
+
+Ajouter using System.Collections.Generic en tête de CoreTests.cs puis insérer les membres suivants dans la même classe. Les deux tests de curseur, la fusion des alias et le compteur échouent sur la base. Le dernier test passe. L’assertion du compteur exprime l’option du total.
+
+```csharp
+        private sealed class FailingAdapter : IMediaServerAdapter, IMovieAdapter
+        {
+            private readonly FakeAdapter _inner = new FakeAdapter();
+            public string Kind => _inner.Kind;
+            public ServerInfo DescribeServer() => _inner.DescribeServer();
+            public IReadOnlyList<MediaLibrary> ListLibraries() => _inner.ListLibraries();
+            public IReadOnlyList<MediaSeries> ListSeries() => _inner.ListSeries();
+            public IReadOnlyList<LibraryItem> ListLibraryEpisodes() => _inner.Library;
+            public IReadOnlyList<WatchEvent> ListPlayedEpisodes(string user) => _inner.History;
+            public IReadOnlyList<MovieLibraryItem> ListLibraryMovies() => _inner.MovieLibrary;
+            public IReadOnlyList<MovieWatchEvent> ListPlayedMovies(string user) => _inner.MovieHistory;
+            public LibraryItem? Find(int series, int? id, int? season, int? number) => null;
+            public LibraryItem? MarkPlayed(string user, RemoteWatch watch,
+                Func<IReadOnlyList<string>?, bool> covers) => throw new IOException("test");
+            public MovieLibraryItem? MarkMoviePlayed(string user, RemoteMovieWatch watch,
+                Func<IReadOnlyList<string>?, bool> covers) => throw new IOException("test");
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task Reverse_failure_keeps_cursor(bool movie)
+        {
+            var (_, store) = Engine();
+            var state = store.Get(UserId)!;
+            state.WatchCursor = state.MovieWatchCursor = "before";
+            store.Save(state);
+            if (movie) _api.MovieWatches.Add(new RemoteMovieWatch { TvdbId = 12 });
+            else _api.Watches.Add(new RemoteWatch { TvdbSeriesId = 500, TvdbEpisodeId = 12 });
+            var engine = new SyncEngine(new FailingAdapter(), store, new HttpClient(_api),
+                () => "https://feedrion.example/api", (_, _) => { });
+            await engine.RunOnceAsync(CancellationToken.None);
+            var saved = new LinkStore(_dir).Get(UserId)!;
+            Assert.Equal("before", movie ? saved.MovieWatchCursor : saved.WatchCursor);
+            Assert.NotNull(saved.LastError);
+        }
+
+        [Fact]
+        public void Film_metadata_enrichment_keeps_last_intent()
+        {
+            var state = new LinkState();
+            state.EnqueueMovie(new MovieWatchEvent { ImdbId = "tt001", Type = WatchEvent.Watched });
+            state.EnqueueMovie(new MovieWatchEvent {
+                ImdbId = "tt001", TvdbId = 42, Type = WatchEvent.Unwatched
+            });
+            Assert.Equal(WatchEvent.Unwatched, Assert.Single(state.PendingMovieEvents).Type);
+        }
+
+        [Fact]
+        public void Movies_in_queue_are_visible()
+        {
+            var state = new LinkState();
+            state.EnqueueMovie(new MovieWatchEvent { TvdbId = 42, Type = WatchEvent.Watched });
+            Assert.Equal(1, LinkView.From(UserId, null, state, null).PendingEvents);
+        }
+
+        [Fact]
+        public void Different_films_stay_distinct()
+        {
+            var state = new LinkState();
+            state.EnqueueMovie(new MovieWatchEvent { ImdbId = "tt001", Type = WatchEvent.Watched });
+            state.EnqueueMovie(new MovieWatchEvent { ImdbId = "tt002", Type = WatchEvent.Watched });
+            Assert.Equal(2, state.PendingMovieEvents.Count);
+        }
+```
