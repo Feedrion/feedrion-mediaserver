@@ -295,3 +295,28 @@ class EmbyReferences(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 ```
+
+## Complément MS-01 · Annulation pendant l’appairage
+
+Ce cas distinct réutilise Hook et Intercept du premier bloc. Insérer dans CoreTests. Une annulation locale effectuée pendant le retour de pair/poll laisse réapparaître le lien en mémoire. L’assertion mémoire échoue, l’assertion disque suivante n’est donc pas atteinte dans ce test. Les deux cas d’inventaire du premier bloc vérifient séparément le stockage après redémarrage. Après correction, préférer attendre la tâche de fin de tentative exposée au test au lieu d’un délai borné. Aucun serveur réel contacté.
+
+```csharp
+        [Fact]
+        public async Task Cancelled_pairing_cannot_recreate_link()
+        {
+            var (_, store) = Engine(linked: false);
+            var intercepted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            SyncEngine engine = null!;
+            engine = Intercept(store, async path => {
+                if (!path.EndsWith("/pair/poll")) return;
+                await engine.UnlinkAsync(UserId, CancellationToken.None);
+                intercepted.TrySetResult(true);
+            });
+            _api.PairStatus = "approved";
+            await engine.StartLinkAsync(UserId, null, null, CancellationToken.None);
+            await intercepted.Task.WaitAsync(TimeSpan.FromSeconds(8));
+            await engine.WaitForWorkAsync(TimeSpan.FromSeconds(2), CancellationToken.None);
+            Assert.Null(store.Get(UserId));
+            Assert.Null(new LinkStore(_dir).Get(UserId));
+        }
+```
