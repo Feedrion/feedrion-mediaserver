@@ -320,3 +320,60 @@ Ce cas distinct réutilise Hook et Intercept du premier bloc. Insérer dans Core
             Assert.Null(new LinkStore(_dir).Get(UserId));
         }
 ```
+
+## Relevé des 41 fichiers de la base
+
+### Moteur commun dans src/Feedrion.MediaServer.Core
+
+| Fichier | Point contrôlé et action proposée |
+|---|---|
+| ActivityLog.cs | MS-05. Conserver 50 entrées locales, prévoir effacement par liaison et expliquer aux administrateurs que les noms sont conservés localement. |
+| Feedrion.MediaServer.Core.csproj | netstandard2.0 et System.Text.Json 8.0.6. Compiler également chaque hôte, le moteur est inclus par les sources. |
+| FeedrionClient.cs | L61–79, 149–240. Le verrou de rotation est par instance alors que ClientFor recrée le client. Sérialiser par liaison, comparer la génération avant rotation et sauvegarde. Rejeter une réponse vide pour un type attendu et vérifier les accusés de réception avant retrait de file. Réserver les réponses sans corps aux opérations définies ainsi. Exploiter Retry-After sur 429 avec attente bornée et annulable. |
+| LinkStore.cs | MS-01, MS-04, MS-05. Éviter la sérialisation complète de listes mutables pendant leur modification. Tester échec disque et rotation simultanée. |
+| LinkView.cs | MS-08. Garder la projection sans jetons et remplacer les messages techniques bruts par des codes publics stables. |
+| Models.cs | MS-02 et MS-07. Conserver JsonIgnore sur les titres et chemins. Valider les deux jetons non vides et le type de plugin avant acceptation. Les métadonnées déclarées du serveur sont envoyées séparément des événements de lecture. |
+| Scrobble.cs | Conserver le seuil de secours 90 hors intervalle 50–100 et la priorité à la fin de lecture signalée par le serveur. Ajouter les bornes exactes 50, 100 et le cas durée inconnue avec lecture terminée. |
+| SyncEngine.cs | MS-01 à MS-06. Éviter le verrou global pendant les écritures longues, instrumenter taille de file et durée par étape. Borner la quantité traitée par passe pour que le dernier compte ne soit pas privé de service. |
+| SyncEngine.Movies.cs | MS-02 à MS-04, MS-06 et MS-07. Factoriser l’acquittement et le suivi de génération avec les épisodes. Conserver la suspension spécifique de 24 h en cas de 404 films, sans bloquer les épisodes. |
+
+### Plugins sous src
+
+| Répertoire | Fichier | Contrôle ou suite proposée |
+|---|---|---|
+| Emby.Plugin.Feedrion | Configuration/configPage.html | Préserver les cinq onglets et le chargement du script embarqué. Vérifier navigation clavier et libellés associés. |
+| Emby.Plugin.Feedrion | Configuration/configPage.js | MS-11. Conserver le DTO avec AllLibraries et IDs séparés par des virgules. Tester une sélection vide. |
+| Emby.Plugin.Feedrion | Emby.Plugin.Feedrion.csproj | MS-12. Contrôler le chargement des références fournies par Emby. Vérifier le besoin de suppression NU1701 à chaque changement de SDK. |
+| Emby.Plugin.Feedrion | EmbyAdapter.cs | MS-10. Tester les IDs internes et l’appartenance à plusieurs bibliothèques sur l’hôte. |
+| Emby.Plugin.Feedrion | FeedrionApi.cs | Contrôle Admin L75. L165–168 aligner la résolution de l’utilisateur avec la création, conserver une voie de purge pour un utilisateur supprimé. Tester un rôle sans élévation et les délais de synchronisation manuelle. |
+| Emby.Plugin.Feedrion | FeedrionEntryPoint.cs | MS-09. L119–135 conserver la tâche de boucle, coordonner annulation et libération du client. Vérifier deux démarrages puis arrêt sans double abonnement. |
+| Emby.Plugin.Feedrion | Plugin.cs | Garder les noms des deux ressources embarquées et l’ID stable entre versions. |
+| Emby.Plugin.Feedrion | PluginConfiguration.cs | Vérifier les bornes de fréquence et l’URL publique avant sauvegarde, sans toucher aux options par utilisateur. |
+| Jellyfin.Plugin.Feedrion | Configuration/configPage.html | MS-11. Tester le corps JSON avec libraryIds null et tableau vide, garder le comportement commun avec Emby. |
+| Jellyfin.Plugin.Feedrion | FeedrionController.cs | RequiresElevation L21 et délai lié à la requête sur Sync. Tester révocation pendant l’attente et restauration du bouton après expiration. |
+| Jellyfin.Plugin.Feedrion | FeedrionSyncService.cs | MS-09. Contrôler le désabonnement des quatre événements et le dernier lot lors de StopAsync. |
+| Jellyfin.Plugin.Feedrion | Jellyfin.Plugin.Feedrion.csproj | Controller et Model 12.3.0, net10.0. Valider le manifeste face aux deux versions avant publication. |
+| Jellyfin.Plugin.Feedrion | JellyfinAdapter.cs | MS-10. Vérifier un déplacement d’épisode avant expiration du cache de dix minutes et les GUID au format attendu. |
+| Jellyfin.Plugin.Feedrion | Plugin.cs | Conserver l’ID spécifique à Jellyfin et vérifier l’ouverture de la page intégrée depuis le tableau de bord. |
+| Jellyfin.Plugin.Feedrion | PluginConfiguration.cs | Même matrice de réglages qu’Emby. Bloquer les bases non HTTPS et confirmer le changement d’origine avant de réutiliser une session, idéalement imposer un nouvel appairage. |
+| Jellyfin.Plugin.Feedrion | ServiceRegistrator.cs | Le moteur singleton reçoit un HttpClient construit dans la fabrique. Clarifier la responsabilité de libération, lier les tâches d’appairage à l’arrêt de l’hôte et garder le délai borné. |
+
+### Distribution, documentation et validation
+
+- .github/dependabot.yml, .github/workflows/ci.yml, .github/workflows/release.yml. YAML lu. Les dépendances hôtes ignorées par Dependabot nécessitent une veille manuelle des correctifs compatibles. Épingler les actions à des SHA vérifiés et séparer les droits de publication et de signature des étapes de construction. Maintenir les exécuteurs hébergés pour les contributions publiques.
+- .gitignore. Ajouter les caches Python issus des tests de packaging. Directory.Build.props et Feedrion.MediaServer.slnx. XML validé, quatre projets compilés, conserver le traitement des avertissements en erreurs. LICENSE et CLAUDE.md. Conserver la licence et les invariants de confidentialité dans les contributions des deux hôtes.
+- README.md et docs/PUBLISHING.md. Documenter les limites des files, le contenu local du journal, la fréquence réelle des inventaires et la vérification de la signature. Ajouter à la recette une installation, une mise à niveau et une désinstallation pour chaque hôte.
+- assets/thumb.png décodée et scripts/render_thumb.py analysé syntaxiquement. Conserver les références de police et tester un rendu reproductible. scripts/package.py analysé puis exécuté sur les deux publications, voir MS-12.
+- tests/Feedrion.MediaServer.Core.Tests/CoreTests.cs, FakeFeedrion.cs et Feedrion.MediaServer.Core.Tests.csproj. Conserver les fixtures locales, ajouter les cas ci-dessus, remplacer la consommation immédiate des pages simulées par une réponse déterminée par le curseur. Exécuter aussi des tests spécifiques aux deux adaptateurs, absents de ce projet de tests du moteur.
+
+## Contrat et résultats reproductibles
+
+Le contrat HTTP prévoit 500 événements, 5 000 ajouts et 5 000 retraits par lot, une génération de 1 à 32 caractères et jusqu’à 1 000 lectures par page. Les tailles actuelles du moteur sont compatibles. Pour MS-03, un GUID au format N tient sur 32 caractères. Distinguer une acceptation dans la file du service d’une application finale. Conserver les modes Premium suspendu, NeverUnwatch et la compatibilité ascendante avec champs inconnus.
+
+Sur copie isolée avec .NET SDK 10.0.405, restauration en série, compilation Release de la solution sans erreur ni avertissement, 35 tests existants réussis, aucune omission. Le lanceur signale un repli vers son dossier temporaire pour les artefacts VSTest. Publication locale des deux plugins puis scripts/package.py avec version d’essai 0.0.0. Chaque ZIP contient une seule DLL et passe le contrôle CRC. Les quatre empreintes SHA-256 concordent. Les deux scripts d’administration passent node --check après extraction du script Jellyfin. Aucun artefact publié.
+
+Les 15 nouveaux cas xUnit exécutés dans la copie donnent 14 échecs cibles et un témoin réussi. Le test Python de packaging donne un sous-cas en échec sur quatre. Les échecs concernent les assertions nouvelles. Les contrôles statiques, les doublures et la compilation ne vérifient pas le fonctionnement de bout en bout sur un serveur installé. Pas de mesure de charge réelle, de validation visuelle ni de test de signature en production.
+
+## Fonctionnalités envisageables après correction
+
+Ajouter une simulation locale de la sélection avant application avec les seuls compteurs d’éléments inclus, exclus et indéterminés. Afficher la progression distincte des films et des épisodes, le motif de suspension et la prochaine reprise. Proposer une réconciliation manuelle limitée à une liaison et une bibliothèque, avec confirmation explicite pour les changements de périmètre, sans transmettre les titres ni les chemins.
