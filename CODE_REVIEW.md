@@ -377,3 +377,52 @@ Les 15 nouveaux cas xUnit exécutés dans la copie donnent 14 échecs cibles et 
 ## Fonctionnalités envisageables après correction
 
 Ajouter une simulation locale de la sélection avant application avec les seuls compteurs d’éléments inclus, exclus et indéterminés. Afficher la progression distincte des films et des épisodes, le motif de suspension et la prochaine reprise. Proposer une réconciliation manuelle limitée à une liaison et une bibliothèque, avec confirmation explicite pour les changements de périmètre, sans transmettre les titres ni les chemins.
+
+## Complément du 12 décembre 2026 · Pannes et charge locale
+
+### MS-13 · P1 · Acquittement HTTP incomplet
+
+FeedrionClient.cs L149–175 accepte un corps vide et désérialise un objet sans compteurs avec les valeurs par défaut. SyncEngine.cs L557–565 et SyncEngine.Movies.cs L204–210 ignorent le résultat et retirent les événements. Six essais sur copie jetable, films puis épisodes selon la variante. Une file contenant un élément avant la passe en contient zéro après relecture du disque dans chacun des cas. Ces résultats simulent une réponse non conforme, ils ne prouvent pas que le service la produit normalement.
+
+Le contrat prévoit accepted et ignored. Le service actuel compte chaque ligne comme acceptée ou ignorée. Valider que les deux entiers sont présents, positifs ou nuls et que leur somme en arithmétique large vaut la taille du lot. Acquitter aussi les refus fonctionnels explicitement comptés, sans les confondre avec des lectures effectivement enregistrées. Mettre un résultat ambigu en attente de rapprochement, arrêter la boucle et signaler un motif local. Éviter la répétition immédiate car le serveur peut déjà avoir accepté le lot. Étudier une clé d’idempotence persistante et additive avant toute relance automatique. Conserver les protections Premium et 404. Dans FakeFeedrion.cs, remplacer le succès constant de une ligne par la taille effective du lot pour les tests à plusieurs événements. Tester le corps conforme avec un accepté et un ignoré ainsi que le cas de deux zéros pour un lot non vide.
+
+Ajouter ces membres dans CoreTests.cs avec les auxiliaires existants. Six assertions de persistance en échec, les assertions LastError suivantes sont donc à rejouer après modification.
+
+```csharp
+        private sealed class Reply : DelegatingHandler
+        {
+            private readonly string _body;
+            public Reply(HttpMessageHandler inner, string body) : base(inner) => _body = body;
+            protected override async Task<HttpResponseMessage> SendAsync(
+                HttpRequestMessage request, CancellationToken ct)
+            {
+                if (!request.RequestUri!.AbsolutePath.EndsWith("/events"))
+                    return await base.SendAsync(request, ct);
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK) {
+                    Content = new StringContent(_body, System.Text.Encoding.UTF8, "application/json")
+                };
+            }
+        }
+
+        [Theory]
+        [InlineData(false, "")]
+        [InlineData(true, "")]
+        [InlineData(false, "{}")]
+        [InlineData(true, "{}")]
+        [InlineData(false, "{\"accepted\":0,\"ignored\":0}")]
+        [InlineData(true, "{\"accepted\":0,\"ignored\":0}")]
+        public async Task Incomplete_ack_keeps_queue(bool movie, string body)
+        {
+            var (_, store) = Engine();
+            var engine = new SyncEngine(_adapter, store, new HttpClient(new Reply(_api, body)),
+                () => "https://feedrion.example/api", (_, _) => { });
+            if (movie) engine.RecordMoviePlayedByServer(UserId, new MovieRef { TvdbId = 17 });
+            else engine.RecordPlayedByServer(UserId, Ep(17));
+            var original = new LinkStore(_dir).Get(UserId)!;
+            Assert.Equal(1, original.PendingEvents.Count + original.PendingMovieEvents.Count);
+            await engine.RunOnceAsync(CancellationToken.None);
+            var saved = new LinkStore(_dir).Get(UserId)!;
+            Assert.Equal(1, saved.PendingEvents.Count + saved.PendingMovieEvents.Count);
+            Assert.NotNull(saved.LastError);
+        }
+```
