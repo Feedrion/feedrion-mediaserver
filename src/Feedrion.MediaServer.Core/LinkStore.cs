@@ -76,7 +76,40 @@ namespace Feedrion.MediaServer.Core
         [JsonPropertyName("pending_movie_library_added")] public List<MovieLibraryItem> PendingMovieLibraryAdded { get; set; } = new List<MovieLibraryItem>();
         [JsonPropertyName("pending_movie_library_removed")] public List<string> PendingMovieLibraryRemoved { get; set; } = new List<string>();
 
+        // The serial of the last full inventory, so two in the same second
+        // still differ.
+        [JsonPropertyName("library_generation")] public long? LibraryGeneration { get; set; }
+        [JsonPropertyName("movie_library_generation")] public long? MovieLibraryGeneration { get; set; }
+
         [JsonIgnore] public bool IsLinked => !string.IsNullOrEmpty(RefreshToken);
+
+        /// <summary>Removed from the store (unlinked): a pass still holding
+        /// this instance can no longer write it back, tokens included.</summary>
+        [JsonIgnore] public bool Detached { get; internal set; }
+
+        // Bumped whenever a full inventory is asked for: one that was running
+        // meanwhile does not count as done.
+        [JsonIgnore] internal int LibraryRevision { get; private set; }
+        [JsonIgnore] internal int MovieLibraryRevision { get; private set; }
+
+        /// <summary>Send the whole episode inventory again at the next pass;
+        /// the piecemeal changes queued so far are part of it.</summary>
+        public void ResetLibrary()
+        {
+            LibraryFullAt = null;
+            LibraryRevision++;
+            PendingLibraryAdded.Clear();
+            PendingLibraryRemoved.Clear();
+        }
+
+        /// <summary>[ResetLibrary], for the films.</summary>
+        public void ResetMovieLibrary()
+        {
+            MovieLibraryFullAt = null;
+            MovieLibraryRevision++;
+            PendingMovieLibraryAdded.Clear();
+            PendingMovieLibraryRemoved.Clear();
+        }
 
         /// <summary>Whether an episode in [libraries] is this link's business.
         /// With a choice made, an episode whose library is unknown is not.</summary>
@@ -91,71 +124,127 @@ namespace Feedrion.MediaServer.Core
 
         /// <summary>Queue an event; a newer event about the same episode
         /// replaces the older one (the last word decides).</summary>
-        public void Enqueue(WatchEvent e)
-        {
-            var key = e.EpisodeKey;
-            PendingEvents.RemoveAll(p => p.EpisodeKey == key);
-            PendingEvents.Add(e);
-            if (PendingEvents.Count > MaxPendingEvents)
-                PendingEvents.RemoveRange(0, PendingEvents.Count - MaxPendingEvents);
-        }
+        public void Enqueue(WatchEvent e) => EnqueueAll(new[] { e });
 
-        /// <summary>Queue a film event; the last word about a film decides.</summary>
-        public void EnqueueMovie(MovieWatchEvent e)
+        /// <summary>Queue events in order, in one go (a history import holds
+        /// thousands): the last word about an episode decides, and the queue
+        /// keeps its newest [MaxPendingEvents].</summary>
+        public void EnqueueAll(IEnumerable<WatchEvent> events) =>
+            PendingEvents = LastWordWins(PendingEvents.Concat(events), e => new[] { e.EpisodeKey }, (a, b) => true, MaxPendingEvents);
+
+        /// <summary>Queue a film event; the last word about a film decides —
+        /// the same film even when it came back with one more id.</summary>
+        public void EnqueueMovie(MovieWatchEvent e) => EnqueueMovies(new[] { e });
+
+        public void EnqueueMovies(IEnumerable<MovieWatchEvent> events) =>
+            PendingMovieEvents = LastWordWins(
+                PendingMovieEvents.Concat(events),
+                e => MovieIds.AllKeys(e.TvdbId, e.ImdbId, e.TmdbId),
+                (a, b) => MovieIds.SameFilm(a.TvdbId, a.ImdbId, a.TmdbId, b.TvdbId, b.ImdbId, b.TmdbId),
+                MaxPendingEvents);
+
+        /// <summary>Keep, of [items] in order, those no LATER item replaces
+        /// (sharing a key, and [same] agreeing), then the newest [max]. The
+        /// same result as replacing one by one, in linear time.</summary>
+        private static List<T> LastWordWins<T>(IEnumerable<T> items, Func<T, IEnumerable<string>> keys, Func<T, T, bool> same, int max)
+            where T : class
         {
-            var key = e.MovieKey;
-            PendingMovieEvents.RemoveAll(p => p.MovieKey == key);
-            PendingMovieEvents.Add(e);
-            if (PendingMovieEvents.Count > MaxPendingEvents)
-                PendingMovieEvents.RemoveRange(0, PendingMovieEvents.Count - MaxPendingEvents);
+            var all = items.ToList();
+            var later = new Dictionary<string, List<T>>(StringComparer.Ordinal);
+            var kept = new List<T>();
+            for (var i = all.Count - 1; i >= 0; i--)
+            {
+                var item = all[i];
+                var itemKeys = keys(item).ToList();
+                var replaced = false;
+                foreach (var key in itemKeys)
+                {
+                    if (!later.TryGetValue(key, out var newer)) continue;
+                    foreach (var n in newer)
+                        if (same(item, n)) { replaced = true; break; }
+                    if (replaced) break;
+                }
+                foreach (var key in itemKeys)
+                {
+                    if (!later.TryGetValue(key, out var list)) later[key] = list = new List<T>(1);
+                    list.Add(item);
+                }
+                if (!replaced) kept.Add(item);
+            }
+            kept.Reverse();
+            if (kept.Count > max) kept.RemoveRange(0, kept.Count - max);
+            return kept;
         }
 
         public void EnqueueMovieLibrary(IEnumerable<MovieLibraryItem> added, IEnumerable<string> removed)
         {
-            foreach (var item in added)
-            {
-                PendingMovieLibraryRemoved.Remove(item.ItemId);
-                PendingMovieLibraryAdded.RemoveAll(a => a.ItemId == item.ItemId);
-                PendingMovieLibraryAdded.Add(item);
-            }
-            foreach (var id in removed)
-            {
-                PendingMovieLibraryAdded.RemoveAll(a => a.ItemId == id);
-                if (!PendingMovieLibraryRemoved.Contains(id)) PendingMovieLibraryRemoved.Add(id);
-            }
-            if (PendingMovieLibraryAdded.Count > MaxPendingLibrary)
-            {
-                PendingMovieLibraryAdded.Clear();
-                PendingMovieLibraryRemoved.Clear();
-                MovieLibraryFullAt = null;
-            }
+            var (keptAdded, keptRemoved) = MergeLibrary(
+                PendingMovieLibraryAdded, PendingMovieLibraryRemoved, added, removed, a => a.ItemId, StringComparer.Ordinal);
+            PendingMovieLibraryAdded = keptAdded;
+            PendingMovieLibraryRemoved = keptRemoved;
+            if (PendingMovieLibraryAdded.Count + PendingMovieLibraryRemoved.Count > MaxPendingLibrary)
+                ResetMovieLibrary();
         }
 
         public void EnqueueLibrary(IEnumerable<LibraryItem> added, IEnumerable<int> removed)
         {
-            foreach (var item in added)
-            {
-                PendingLibraryRemoved.Remove(item.TvdbEpisodeId);
-                PendingLibraryAdded.RemoveAll(a => a.TvdbEpisodeId == item.TvdbEpisodeId);
-                PendingLibraryAdded.Add(item);
-            }
+            var (keptAdded, keptRemoved) = MergeLibrary(
+                PendingLibraryAdded, PendingLibraryRemoved, added, removed, a => a.TvdbEpisodeId, EqualityComparer<int>.Default);
+            PendingLibraryAdded = keptAdded;
+            PendingLibraryRemoved = keptRemoved;
+            // Too much to send piecemeal (arrivals and departures alike): the
+            // next full re-send covers it.
+            if (PendingLibraryAdded.Count + PendingLibraryRemoved.Count > MaxPendingLibrary)
+                ResetLibrary();
+        }
+
+        /// <summary>The last change about an item wins: an arrival cancels a
+        /// queued departure and the other way round; [removed] is applied
+        /// after [added], as the caller hands them over.</summary>
+        private static (List<TItem>, List<TKey>) MergeLibrary<TItem, TKey>(
+            List<TItem> pendingAdded, List<TKey> pendingRemoved,
+            IEnumerable<TItem> added, IEnumerable<TKey> removed,
+            Func<TItem, TKey> key, IEqualityComparer<TKey> comparer)
+        {
+            var newAdded = new List<TItem>();
+            var addedKeys = new HashSet<TKey>(comparer);
+            foreach (var item in added.Reverse())
+                if (addedKeys.Add(key(item))) newAdded.Add(item);
+            newAdded.Reverse();
+            var newRemoved = new List<TKey>();
+            var removedKeys = new HashSet<TKey>(comparer);
             foreach (var id in removed)
-            {
-                PendingLibraryAdded.RemoveAll(a => a.TvdbEpisodeId == id);
-                if (!PendingLibraryRemoved.Contains(id)) PendingLibraryRemoved.Add(id);
-            }
-            if (PendingLibraryAdded.Count > MaxPendingLibrary)
-            {
-                // Too much to send piecemeal: the next full re-send covers it.
-                PendingLibraryAdded.Clear();
-                PendingLibraryRemoved.Clear();
-                LibraryFullAt = null;
-            }
+                if (removedKeys.Add(id)) newRemoved.Add(id);
+
+            var keptAdded = pendingAdded
+                .Where(a => !addedKeys.Contains(key(a)) && !removedKeys.Contains(key(a)))
+                .Concat(newAdded.Where(a => !removedKeys.Contains(key(a))))
+                .ToList();
+            var stillRemoved = new HashSet<TKey>(comparer);
+            var keptRemoved = new List<TKey>();
+            foreach (var id in pendingRemoved)
+                if ((!addedKeys.Contains(id) || removedKeys.Contains(id)) && stillRemoved.Add(id)) keptRemoved.Add(id);
+            foreach (var id in newRemoved)
+                if (stillRemoved.Add(id)) keptRemoved.Add(id);
+            return (keptAdded, keptRemoved);
+        }
+
+        /// <summary>A file read back may lack a list (written by hand, or by a
+        /// version that left it out): never a null collection afterwards.</summary>
+        internal void Normalize()
+        {
+            PendingEvents = (PendingEvents ?? new List<WatchEvent>()).Where(e => e != null).ToList();
+            PendingLibraryAdded = (PendingLibraryAdded ?? new List<LibraryItem>()).Where(e => e != null).ToList();
+            PendingLibraryRemoved = PendingLibraryRemoved ?? new List<int>();
+            PendingMovieEvents = (PendingMovieEvents ?? new List<MovieWatchEvent>()).Where(e => e != null).ToList();
+            PendingMovieLibraryAdded = (PendingMovieLibraryAdded ?? new List<MovieLibraryItem>()).Where(e => e != null).ToList();
+            PendingMovieLibraryRemoved = (PendingMovieLibraryRemoved ?? new List<string>()).Where(e => e != null).ToList();
+            if (LibraryIds != null) LibraryIds = LibraryIds.Where(id => !string.IsNullOrWhiteSpace(id)).ToList();
         }
     }
 
     /// <summary>The links, one JSON file each in the plugin's data folder,
-    /// written atomically (temp file, then move).</summary>
+    /// written atomically (temp file, flushed, then swapped in).</summary>
     public sealed class LinkStore
     {
         private static readonly JsonSerializerOptions Json = new JsonSerializerOptions
@@ -167,25 +256,67 @@ namespace Feedrion.MediaServer.Core
         private readonly string _dir;
         private readonly object _gate = new object();
         private readonly Dictionary<string, LinkState> _links;
+        private readonly List<string> _damaged = new List<string>();
 
         public string DirectoryPath => _dir;
+
+        /// <summary>The files skipped at start (name only, never content).</summary>
+        public IReadOnlyList<string> DamagedFiles
+        {
+            get { lock (_gate) return _damaged.ToList(); }
+        }
 
         public LinkStore(string directory)
         {
             _dir = directory;
             Directory.CreateDirectory(_dir);
             _links = new Dictionary<string, LinkState>(StringComparer.OrdinalIgnoreCase);
-            foreach (var path in Directory.GetFiles(_dir, "link-*.json"))
+            // A write interrupted by an older version could leave only its
+            // temp file: it is the latest state, adopted if it reads well.
+            foreach (var temp in Directory.GetFiles(_dir, "link-*.json" + AtomicFile.TempSuffix))
             {
+                var path = temp.Substring(0, temp.Length - AtomicFile.TempSuffix.Length);
                 try
                 {
-                    var state = JsonSerializer.Deserialize<LinkState>(File.ReadAllText(path, Encoding.UTF8), Json);
-                    if (state != null && state.ServerUserId.Length > 0) _links[state.ServerUserId] = state;
+                    if (File.Exists(path) || Read(temp, path) == null) File.Delete(temp);
+                    else File.Move(temp, path);
                 }
-                catch (Exception e) when (e is IOException || e is JsonException)
+                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+                {
+                    // Left there; the next save overwrites it.
+                }
+            }
+            foreach (var path in Directory.GetFiles(_dir, "link-*.json"))
+            {
+                if (!path.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) continue;
+                var state = Read(path, path);
+                if (state == null)
                 {
                     // A damaged file is skipped, never fatal: that user re-links.
+                    _damaged.Add(Path.GetFileName(path));
+                    continue;
                 }
+                _links[state.ServerUserId] = state;
+            }
+        }
+
+        /// <summary>The link in [path], meant to be [target]; null when it does
+        /// not read as one (no user id, or another user's file name).</summary>
+        private static LinkState? Read(string path, string target)
+        {
+            try
+            {
+                var state = JsonSerializer.Deserialize<LinkState>(File.ReadAllText(path, Encoding.UTF8), Json);
+                if (state == null || string.IsNullOrWhiteSpace(state.ServerUserId)) return null;
+                if (!string.Equals("link-" + SafeName(state.ServerUserId) + ".json", Path.GetFileName(target), StringComparison.OrdinalIgnoreCase))
+                    return null;
+                state.Normalize();
+                return state;
+            }
+            catch (Exception e) when (e is IOException || e is JsonException || e is UnauthorizedAccessException
+                || e is NotSupportedException || e is InvalidOperationException || e is ArgumentException)
+            {
+                return null;
             }
         }
 
@@ -199,16 +330,19 @@ namespace Feedrion.MediaServer.Core
             lock (_gate) return _links.TryGetValue(serverUserId, out var s) ? s : null;
         }
 
-        public void Save(LinkState state)
+        /// <summary>Write [state]. Refused (false) for an instance this store no
+        /// longer holds — removed, or replaced by a newer link: a pass that
+        /// was running when the user was unlinked cannot bring the link back.</summary>
+        public bool Save(LinkState state)
         {
             lock (_gate)
             {
-                _links[state.ServerUserId] = state;
+                if (state.Detached) return false;
+                if (_links.TryGetValue(state.ServerUserId, out var current) && !ReferenceEquals(current, state)) return false;
                 var path = PathFor(state.ServerUserId);
-                var temp = path + ".tmp";
-                File.WriteAllText(temp, JsonSerializer.Serialize(state, Json), Encoding.UTF8);
-                if (File.Exists(path)) File.Delete(path);
-                File.Move(temp, path);
+                AtomicFile.WriteAllText(path, JsonSerializer.Serialize(state, Json));
+                _links[state.ServerUserId] = state;
+                return true;
             }
         }
 
@@ -216,15 +350,18 @@ namespace Feedrion.MediaServer.Core
         {
             lock (_gate)
             {
+                if (_links.TryGetValue(serverUserId, out var current)) current.Detached = true;
                 _links.Remove(serverUserId);
-                var path = PathFor(serverUserId);
-                if (File.Exists(path)) File.Delete(path);
+                AtomicFile.Delete(PathFor(serverUserId));
             }
         }
 
+        private static string SafeName(string serverUserId) =>
+            new string(serverUserId.Where(c => char.IsLetterOrDigit(c) || c == '-').ToArray());
+
         private string PathFor(string serverUserId)
         {
-            var safe = new string(serverUserId.Where(c => char.IsLetterOrDigit(c) || c == '-').ToArray());
+            var safe = SafeName(serverUserId);
             if (safe.Length == 0) throw new ArgumentException("Invalid server user id.", nameof(serverUserId));
             return Path.Combine(_dir, "link-" + safe + ".json");
         }
@@ -247,6 +384,8 @@ namespace Feedrion.MediaServer.Core
 
         public void SaveTokens(string accessToken, string refreshToken)
         {
+            // An unlinked user's rotated session is not kept anywhere.
+            if (_state.Detached) return;
             _state.AccessToken = accessToken;
             if (refreshToken.Length > 0) _state.RefreshToken = refreshToken;
             _store.Save(_state);
@@ -254,6 +393,7 @@ namespace Feedrion.MediaServer.Core
 
         public void Forget()
         {
+            if (_state.Detached) return;
             _state.AccessToken = null;
             _state.RefreshToken = null;
             _state.LastError = "revoked";

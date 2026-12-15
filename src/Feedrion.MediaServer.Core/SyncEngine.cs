@@ -60,6 +60,29 @@ namespace Feedrion.MediaServer.Core
         LibraryItem? Find(int tvdbSeriesId, int? tvdbEpisodeId, int? season, int? number);
     }
 
+    /// <summary>Optional, for an adapter that indexes its library: every copy
+    /// of an episode the server still holds, so that removing one copy does
+    /// not tell Feedrion the episode is gone while another, in a library the
+    /// link covers, is still there.</summary>
+    public interface ILibraryCopies
+    {
+        /// <summary>The copies of the episode the server holds now.</summary>
+        IReadOnlyList<LibraryItem> EpisodeCopies(int tvdbEpisodeId);
+
+        /// <summary>The library changed: the next lookup lists it again.</summary>
+        void InvalidateIndex();
+    }
+
+    /// <summary>A pass stopped for a reason of this server's own (not a
+    /// Feedrion answer): what it was doing stays queued for the next pass.</summary>
+    public sealed class SyncProblemException : Exception
+    {
+        public SyncProblemException(string code) : base("Feedrion sync: " + code) => Code = code;
+
+        /// <summary>A short code for the configuration page (« last error »).</summary>
+        public string Code { get; }
+    }
+
     public sealed class PendingLink
     {
         public string UserCode { get; set; } = "";
@@ -127,7 +150,7 @@ namespace Feedrion.MediaServer.Core
             {
                 foreach (var state in _store.All().Where(s => s.IsLinked))
                 {
-                    state.LibraryFullAt = null;
+                    state.ResetLibrary();
                     _store.Save(state);
                 }
             }
@@ -162,36 +185,50 @@ namespace Feedrion.MediaServer.Core
             return pending;
         }
 
+        private bool IsCurrent(string serverUserId, PendingLink pending) =>
+            _pending.TryGetValue(serverUserId, out var current) && ReferenceEquals(current, pending);
+
+        /// <summary>Drop [pending] only: a newer request for the same user stays.</summary>
+        private void DropPending(string serverUserId, PendingLink pending) =>
+            ((ICollection<KeyValuePair<string, PendingLink>>)_pending).Remove(new KeyValuePair<string, PendingLink>(serverUserId, pending));
+
         private async Task PollAsync(string serverUserId, string? serverUserName, PairingStart start, PendingLink pending)
         {
             var client = ClientFor(null);
             var interval = TimeSpan.FromSeconds(Math.Max(2, start.Interval));
-            while (Clock() < pending.ExpiresAt && _pending.TryGetValue(serverUserId, out var current) && current == pending)
+            while (Clock() < pending.ExpiresAt && IsCurrent(serverUserId, pending))
             {
                 await Task.Delay(interval).ConfigureAwait(false);
+                if (!IsCurrent(serverUserId, pending)) return;
                 try
                 {
                     var poll = await client.PollPairingAsync(start.DeviceCode, CancellationToken.None).ConfigureAwait(false);
                     if (poll.Status == "expired") break;
                     if (!poll.IsApproved) continue;
-                    var state = _store.Get(serverUserId) ?? new LinkState { ServerUserId = serverUserId };
-                    state.ServerUserName = serverUserName;
-                    state.AccessToken = poll.AccessToken;
-                    state.RefreshToken = poll.RefreshToken;
-                    state.FamilyId = poll.FamilyId;
-                    state.LinkedAt = Clock();
-                    state.LastError = null;
-                    // A new account starts from now: nothing it never asked for
-                    // is replayed back at the server.
-                    state.WatchCursor = null;
-                    state.ImportDone = false;
-                    state.ServerInfoSent = null;
-                    state.LibraryFullAt = null;
-                    state.MovieWatchCursor = null;
-                    state.MovieImportDone = false;
-                    state.MovieLibraryFullAt = null;
-                    _store.Save(state);
-                    _pending.TryRemove(serverUserId, out _);
+                    lock (_gate)
+                    {
+                        // Cancelled (unlinked) or replaced by a newer request
+                        // while Feedrion answered: this attempt links nothing.
+                        if (!IsCurrent(serverUserId, pending)) return;
+                        var state = _store.Get(serverUserId) ?? new LinkState { ServerUserId = serverUserId };
+                        state.ServerUserName = serverUserName;
+                        state.AccessToken = poll.AccessToken;
+                        state.RefreshToken = poll.RefreshToken;
+                        state.FamilyId = poll.FamilyId;
+                        state.LinkedAt = Clock();
+                        state.LastError = null;
+                        // A new account starts from now: nothing it never asked for
+                        // is replayed back at the server.
+                        state.WatchCursor = null;
+                        state.ImportDone = false;
+                        state.ServerInfoSent = null;
+                        state.ResetLibrary();
+                        state.MovieWatchCursor = null;
+                        state.MovieImportDone = false;
+                        state.ResetMovieLibrary();
+                        _store.Save(state);
+                        DropPending(serverUserId, pending);
+                    }
                     Wake();
                     return;
                 }
@@ -206,20 +243,29 @@ namespace Feedrion.MediaServer.Core
                     return;
                 }
             }
-            _pending.TryRemove(serverUserId, out _);
+            DropPending(serverUserId, pending);
         }
 
-        /// <summary>Sign the link out on both sides. Feedrion being unreachable
-        /// does not keep the link here: the reader can still revoke it in the app.</summary>
+        /// <summary>Sign the link out on both sides. The link is gone here
+        /// first, before Feedrion is called: a pass running meanwhile cannot
+        /// write it back. Feedrion being unreachable does not keep the link
+        /// here: the reader can still revoke it in the app.</summary>
         public async Task UnlinkAsync(string serverUserId, CancellationToken ct)
         {
-            var state = _store.Get(serverUserId);
-            _pending.TryRemove(serverUserId, out _);
-            if (state == null) return;
+            LinkState? state;
+            lock (_gate)
+            {
+                _pending.TryRemove(serverUserId, out _);
+                state = _store.Get(serverUserId);
+                if (state == null) return;
+                _store.Remove(serverUserId);
+            }
             if (state.IsLinked)
             {
                 try
                 {
+                    // The detached copy: a token rotated now is used for this
+                    // call and kept nowhere.
                     await ClientFor(state).DisconnectAsync(ct).ConfigureAwait(false);
                 }
                 catch (Exception e)
@@ -227,7 +273,6 @@ namespace Feedrion.MediaServer.Core
                     _log("Feedrion: could not tell Feedrion about the disconnection", e);
                 }
             }
-            _store.Remove(serverUserId);
         }
 
         // ── What the server tells the engine ──────────────────────────────────
@@ -265,22 +310,49 @@ namespace Feedrion.MediaServer.Core
         }
 
         /// <summary>Episodes arrived on, or left, the server — for every link
-        /// whose libraries hold them. A removal is told to every link: an id
-        /// Feedrion does not hold for it is a no-op there.</summary>
-        public void RecordLibraryChange(IReadOnlyCollection<LibraryItem> added, IReadOnlyCollection<int> removed)
+        /// whose libraries hold them. A removal is told to a link unless the
+        /// server still holds another copy of the episode in a library the
+        /// link covers (that copy is sent instead); an id Feedrion does not
+        /// hold for the link is a no-op there.</summary>
+        public void RecordLibraryChange(IReadOnlyCollection<LibraryItem> added, IReadOnlyCollection<int> removed) =>
+            RecordLibraryChange(added, removed, wake: true);
+
+        private void RecordLibraryChange(IReadOnlyCollection<LibraryItem> added, IReadOnlyCollection<int> removed, bool wake)
         {
             if (added.Count == 0 && removed.Count == 0) return;
+            var copies = new Dictionary<int, IReadOnlyList<LibraryItem>>();
+            if (removed.Count > 0 && _adapter is ILibraryCopies index)
+            {
+                foreach (var id in removed.Distinct())
+                {
+                    try { copies[id] = index.EpisodeCopies(id); }
+                    catch (Exception e)
+                    {
+                        _log("Feedrion: could not look for another copy of a removed episode", e);
+                    }
+                }
+            }
             lock (_gate)
             {
                 foreach (var state in _store.All().Where(s => s.IsLinked))
                 {
                     var mine = added.Where(a => state.Covers(a.LibraryIds) && !IsIgnored(a.TvdbSeriesId)).ToList();
-                    if (mine.Count == 0 && removed.Count == 0) continue;
-                    state.EnqueueLibrary(mine, removed);
+                    var gone = new List<int>();
+                    foreach (var id in removed)
+                    {
+                        var other = copies.TryGetValue(id, out var held)
+                            ? held.Where(c => state.Covers(c.LibraryIds) && !IsIgnored(c.TvdbSeriesId))
+                                .OrderBy(c => c.ItemId, StringComparer.Ordinal).FirstOrDefault()
+                            : null;
+                        if (other != null) mine.Add(other);
+                        else gone.Add(id);
+                    }
+                    if (mine.Count == 0 && gone.Count == 0) continue;
+                    state.EnqueueLibrary(mine, gone);
                     _store.Save(state);
                 }
             }
-            Wake();
+            if (wake) Wake();
         }
 
         /// <summary>The configuration page's settings for one server user. They
@@ -310,19 +382,17 @@ namespace Feedrion.MediaServer.Core
                 if (moviesChanged)
                 {
                     state.MovieImportDone = false;
-                    state.MovieLibraryFullAt = null;
-                    state.PendingMovieLibraryAdded.Clear();
-                    state.PendingMovieLibraryRemoved.Clear();
+                    state.ResetMovieLibrary();
                 }
                 state.LibraryIds = libraries;
                 // Not a reason to send anything again: it only filters what comes.
                 state.NeverUnwatch = settings.NeverUnwatch;
+                // What is queued is checked against the new choice right
+                // before it is sent; the inventory goes again in full.
                 if (changed)
                 {
                     state.ImportDone = false;
-                    state.LibraryFullAt = null;
-                    state.PendingLibraryAdded.Clear();
-                    state.PendingLibraryRemoved.Clear();
+                    state.ResetLibrary();
                 }
                 _store.Save(state);
             }
@@ -351,6 +421,7 @@ namespace Feedrion.MediaServer.Core
             Episode = ep.TvdbEpisodeId.HasValue ? null : ep.Number,
             At = Clock(),
             Percent = percent.HasValue ? Math.Round(percent.Value, 1) : (double?)null,
+            LibraryIds = ep.LibraryIds,
         };
 
         private void Remember(LinkState state, WatchEvent e)
@@ -429,8 +500,8 @@ namespace Feedrion.MediaServer.Core
             {
                 foreach (var state in _store.All().Where(s => s.IsLinked))
                 {
-                    state.LibraryFullAt = null;
-                    state.MovieLibraryFullAt = null;
+                    state.ResetLibrary();
+                    state.ResetMovieLibrary();
                     state.MoviesUnsupportedAt = null;
                     _store.Save(state);
                 }
@@ -452,6 +523,15 @@ namespace Feedrion.MediaServer.Core
                         await SyncLinkAsync(state, ct).ConfigureAwait(false);
                         state.LastError = null;
                         state.LastSyncAt = Clock();
+                    }
+                    catch (LinkGoneException)
+                    {
+                        // Unlinked during the pass: nothing more about it.
+                        continue;
+                    }
+                    catch (SyncProblemException e)
+                    {
+                        state.LastError = e.Code;
                     }
                     catch (FeedrionApiException e) when (e.IsPremiumRequired)
                     {
@@ -516,16 +596,13 @@ namespace Feedrion.MediaServer.Core
                 // events played since come after it in the queue.
                 var history = _adapter.ListPlayedEpisodes(state.ServerUserId)
                     .Where(e => state.Covers(e.LibraryIds) && !IsIgnored(e.TvdbSeriesId)).ToList();
+                foreach (var e in history) Remember(state, e);
                 lock (_gate)
                 {
+                    Ensure(state);
                     var later = state.PendingEvents.ToList();
                     state.PendingEvents.Clear();
-                    foreach (var e in history)
-                    {
-                        Remember(state, e);
-                        state.Enqueue(e);
-                    }
-                    foreach (var e in later) state.Enqueue(e);
+                    state.EnqueueAll(history.Concat(later));
                     state.ImportDone = true;
                     _store.Save(state);
                 }
@@ -537,6 +614,34 @@ namespace Feedrion.MediaServer.Core
             await SyncMoviesAsync(client, state, config, ct).ConfigureAwait(false);
         }
 
+        /// <summary>The link was unlinked during the pass: stop there.</summary>
+        private sealed class LinkGoneException : Exception
+        {
+        }
+
+        private static void Ensure(LinkState state)
+        {
+            if (state.Detached) throw new LinkGoneException();
+        }
+
+        /// <summary>Whether a queued event is still within the link's libraries
+        /// — the choice may have changed while it waited. Null: its library is
+        /// unknown (queued by a version that did not keep it) and the last
+        /// listing does not know the episode either; it waits.</summary>
+        private bool? InScope(LinkState state, WatchEvent e)
+        {
+            if (state.LibraryIds == null) return true;
+            if (e.LibraryIds == null)
+            {
+                LibraryItem? known;
+                try { known = _adapter.Find(e.TvdbSeriesId, e.TvdbEpisodeId, e.LocalSeason ?? e.Season, e.LocalNumber ?? e.Episode); }
+                catch (Exception) { known = null; }
+                if (known?.LibraryIds == null) return null;
+                e.LibraryIds = known.LibraryIds;
+            }
+            return state.Covers(e.LibraryIds);
+        }
+
         private async Task FlushEventsAsync(FeedrionClient client, LinkState state, CancellationToken ct)
         {
             while (true)
@@ -545,26 +650,42 @@ namespace Feedrion.MediaServer.Core
                 var ignored = IgnoredSeries();
                 lock (_gate)
                 {
-                    // Queued before its series was ignored, or before « never
-                    // unwatch » was ticked: never sent.
+                    Ensure(state);
+                    // Queued before its series was ignored, before « never
+                    // unwatch » was ticked, or in a library the link no longer
+                    // covers: never sent.
                     var dropped = state.PendingEvents.RemoveAll(e =>
                         (ignored.Count > 0 && ignored.Contains(e.TvdbSeriesId))
-                        || (state.NeverUnwatch && e.Type == WatchEvent.Unwatched));
+                        || (state.NeverUnwatch && e.Type == WatchEvent.Unwatched)
+                        || InScope(state, e) == false);
                     if (dropped > 0) _store.Save(state);
-                    batch = state.PendingEvents.Take(EventsPerCall).ToList();
+                    batch = state.PendingEvents.Where(e => InScope(state, e) == true).Take(EventsPerCall).ToList();
                 }
                 if (batch.Count == 0) return;
-                await client.PostEventsAsync(batch, state.AddNewShows, ct).ConfigureAwait(false);
+                var result = await client.PostEventsAsync(batch, state.AddNewShows, ct).ConfigureAwait(false);
+                // An answer that does not account for the whole batch keeps it
+                // queued: Feedrion may not have it. Sent again at the next pass
+                // (a watch Feedrion already has is ignored there), not now.
+                if (!EventsResult.Acknowledges(result, batch.Count)) throw new SyncProblemException("events_not_acknowledged");
                 // Every label of the batch is released; the log keeps the last 50.
                 var logged = batch.Select(e => Sent(state, e)).ToList();
                 _activity.Add(logged.Skip(Math.Max(0, logged.Count - ActivityLog.Keep)));
                 lock (_gate)
                 {
                     // Only what was sent, and only if nothing newer replaced it.
-                    foreach (var sent in batch) state.PendingEvents.Remove(sent);
+                    var sent = new HashSet<WatchEvent>(batch);
+                    state.PendingEvents.RemoveAll(sent.Contains);
                     _store.Save(state);
                 }
             }
+        }
+
+        /// <summary>A full inventory's generation: the time in seconds, and
+        /// never the same as the previous one (two in one second differ).</summary>
+        private long NextGeneration(long? previous)
+        {
+            var now = Clock().ToUnixTimeSeconds();
+            return previous.HasValue && now <= previous.Value ? previous.Value + 1 : now;
         }
 
         private async Task SyncLibraryAsync(FeedrionClient client, LinkState state, CancellationToken ct)
@@ -572,27 +693,46 @@ namespace Feedrion.MediaServer.Core
             var due = state.LibraryFullAt == null || Clock() - state.LibraryFullAt.Value > LibraryResendEvery;
             if (due)
             {
+                // What is queued NOW is part of the listing taken next; what
+                // arrives during the send is not, and goes after it.
+                int revision;
+                HashSet<LibraryItem> coveredAdded;
+                HashSet<int> coveredRemoved;
+                lock (_gate)
+                {
+                    revision = state.LibraryRevision;
+                    coveredAdded = new HashSet<LibraryItem>(state.PendingLibraryAdded);
+                    coveredRemoved = new HashSet<int>(state.PendingLibraryRemoved);
+                }
                 var items = _adapter.ListLibraryEpisodes()
                     .Where(i => state.Covers(i.LibraryIds) && !IsIgnored(i.TvdbSeriesId)).ToList();
-                var generation = Clock().ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
+                var generation = NextGeneration(state.LibraryGeneration);
                 var pages = items.Count == 0 ? 1 : (items.Count + LibraryPerCall - 1) / LibraryPerCall;
                 for (var page = 0; page < pages; page++)
                 {
+                    Ensure(state);
                     await client.PostLibraryAsync(new LibraryBatch
                     {
                         Items = items.Skip(page * LibraryPerCall).Take(LibraryPerCall).ToList(),
-                        Generation = generation,
+                        Generation = generation.ToString(System.Globalization.CultureInfo.InvariantCulture),
                         Final = page == pages - 1,
                     }, ct).ConfigureAwait(false);
                 }
                 lock (_gate)
                 {
-                    state.LibraryFullAt = Clock();
-                    state.PendingLibraryAdded.Clear();
-                    state.PendingLibraryRemoved.Clear();
+                    Ensure(state);
+                    state.LibraryGeneration = generation;
+                    // A new full send was asked for meanwhile (libraries chosen
+                    // again, ignored series): this one does not count.
+                    if (state.LibraryRevision == revision)
+                    {
+                        state.LibraryFullAt = Clock();
+                        state.PendingLibraryAdded.RemoveAll(coveredAdded.Contains);
+                        state.PendingLibraryRemoved.RemoveAll(coveredRemoved.Contains);
+                    }
                     _store.Save(state);
+                    if (state.LibraryRevision != revision) return;
                 }
-                return;
             }
             while (true)
             {
@@ -600,6 +740,7 @@ namespace Feedrion.MediaServer.Core
                 List<int> removed;
                 lock (_gate)
                 {
+                    Ensure(state);
                     state.PendingLibraryAdded.RemoveAll(a => IsIgnored(a.TvdbSeriesId));
                     added = state.PendingLibraryAdded.Take(LibraryPerCall).ToList();
                     removed = state.PendingLibraryRemoved.Take(LibraryPerCall).ToList();
@@ -608,8 +749,11 @@ namespace Feedrion.MediaServer.Core
                 await client.PostLibraryAsync(new LibraryBatch { Items = added, Removed = removed }, ct).ConfigureAwait(false);
                 lock (_gate)
                 {
-                    foreach (var a in added) state.PendingLibraryAdded.Remove(a);
-                    foreach (var r in removed) state.PendingLibraryRemoved.Remove(r);
+                    Ensure(state);
+                    var sentAdded = new HashSet<LibraryItem>(added);
+                    var sentRemoved = new HashSet<int>(removed);
+                    state.PendingLibraryAdded.RemoveAll(sentAdded.Contains);
+                    state.PendingLibraryRemoved.RemoveAll(sentRemoved.Contains);
                     _store.Save(state);
                 }
             }
@@ -621,14 +765,19 @@ namespace Feedrion.MediaServer.Core
             {
                 var watches = await client.GetWatchedAsync(state.WatchCursor, WatchesPerCall, ct).ConfigureAwait(false);
                 var applied = new List<ActivityEntry>();
+                var failed = 0;
                 foreach (var watch in watches.Watches)
                 {
+                    Ensure(state);
                     if (IsIgnored(watch.TvdbSeriesId)) continue;
-                    var key = "e" + watch.TvdbEpisodeId;
+                    var echoKeys = new[]
+                    {
+                        state.ServerUserId + "|e" + watch.TvdbEpisodeId,
+                        state.ServerUserId + "|s" + watch.TvdbSeriesId + ":" + watch.Season + ":" + watch.Episode,
+                    };
                     // Before the server is touched: its own event comes back
                     // from inside MarkPlayed on some servers.
-                    _echoes[state.ServerUserId + "|" + key] = Clock();
-                    _echoes[state.ServerUserId + "|s" + watch.TvdbSeriesId + ":" + watch.Season + ":" + watch.Episode] = Clock();
+                    foreach (var key in echoKeys) _echoes[key] = Clock();
                     try
                     {
                         var marked = _adapter.MarkPlayed(state.ServerUserId, watch, state.Covers);
@@ -647,12 +796,19 @@ namespace Feedrion.MediaServer.Core
                     }
                     catch (Exception e)
                     {
+                        // Nothing was set: a later event about it is news again.
+                        foreach (var key in echoKeys) _echoes.TryRemove(key, out _);
+                        failed++;
                         _log("Feedrion: could not mark an episode played", e);
                     }
                 }
                 _activity.Add(applied);
+                // A page with a failure is not acknowledged: it is read again
+                // at the next pass (marking played twice changes nothing).
+                if (failed > 0) throw new SyncProblemException("mark_played_failed");
                 lock (_gate)
                 {
+                    Ensure(state);
                     state.WatchCursor = watches.Cursor;
                     _store.Save(state);
                 }

@@ -85,10 +85,7 @@ namespace Feedrion.MediaServer.Core
                 try
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(_path) ?? ".");
-                    var temp = _path + ".tmp";
-                    File.WriteAllText(temp, JsonSerializer.Serialize(_entries, Json), Encoding.UTF8);
-                    if (File.Exists(_path)) File.Delete(_path);
-                    File.Move(temp, _path);
+                    AtomicFile.WriteAllText(_path, JsonSerializer.Serialize(_entries, Json));
                 }
                 catch (IOException)
                 {

@@ -112,7 +112,30 @@ namespace Feedrion.MediaServer.Core
         /// series the account already follows.</summary>
         public Task<EventsResult> PostEventsAsync(System.Collections.Generic.IList<WatchEvent> events, bool addNewShows, CancellationToken ct) =>
             SendAsync<EventsResult>(HttpMethod.Post, "/integrations/v1/mediaserver/events",
-                new { events, add_new_shows = addNewShows }, true, ct);
+                new { events = System.Linq.Enumerable.ToList(System.Linq.Enumerable.Select(events, Wire)), add_new_shows = addNewShows }, true, ct);
+
+        // What leaves for an event: the contract's fields, nothing the queue
+        // keeps beside them (libraries, names).
+        private static object Wire(WatchEvent e) => new
+        {
+            type = e.Type,
+            tvdb_series_id = e.TvdbSeriesId,
+            tvdb_episode_id = e.TvdbEpisodeId,
+            season = e.Season,
+            episode = e.Episode,
+            at = e.At,
+            percent = e.Percent,
+        };
+
+        private static object Wire(MovieWatchEvent e) => new
+        {
+            type = e.Type,
+            tvdb_id = e.TvdbId,
+            imdb_id = e.ImdbId,
+            tmdb_id = e.TmdbId,
+            at = e.At,
+            percent = e.Percent,
+        };
 
         public Task<LibraryResult> PostLibraryAsync(LibraryBatch batch, CancellationToken ct) =>
             SendAsync<LibraryResult>(HttpMethod.Post, "/integrations/v1/mediaserver/library", batch, true, ct);
@@ -129,7 +152,7 @@ namespace Feedrion.MediaServer.Core
         /// to films the account already follows.</summary>
         public Task<EventsResult> PostMovieEventsAsync(System.Collections.Generic.IList<MovieWatchEvent> events, bool addNewMovies, CancellationToken ct) =>
             SendAsync<EventsResult>(HttpMethod.Post, "/integrations/v1/mediaserver/movies/events",
-                new { events, add_new_movies = addNewMovies }, true, ct);
+                new { events = System.Linq.Enumerable.ToList(System.Linq.Enumerable.Select(events, Wire)), add_new_movies = addNewMovies }, true, ct);
 
         public Task<LibraryResult> PostMovieLibraryAsync(MovieLibraryBatch batch, CancellationToken ct) =>
             SendAsync<LibraryResult>(HttpMethod.Post, "/integrations/v1/mediaserver/movies/library", batch, true, ct);

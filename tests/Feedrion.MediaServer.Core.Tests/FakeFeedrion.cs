@@ -69,9 +69,10 @@ namespace Feedrion.MediaServer.Core.Tests
             if (path.StartsWith("/api/integrations/v1/mediaserver/events"))
             {
                 var doc = JsonDocument.Parse(body!);
-                EventBatches.Add(JsonSerializer.Deserialize<List<WatchEvent>>(doc.RootElement.GetProperty("events").GetRawText())!);
+                var batch = JsonSerializer.Deserialize<List<WatchEvent>>(doc.RootElement.GetProperty("events").GetRawText())!;
+                EventBatches.Add(batch);
                 EventBatchAddNewShows.Add(doc.RootElement.TryGetProperty("add_new_shows", out var add) ? add.GetBoolean() : (bool?)null);
-                return Json(new { accepted = 1, ignored = 0 });
+                return Json(new { accepted = batch.Count, ignored = 0 });
             }
             if (path.StartsWith("/api/integrations/v1/mediaserver/library"))
             {
@@ -90,9 +91,10 @@ namespace Feedrion.MediaServer.Core.Tests
                 if (path.StartsWith("/api/integrations/v1/mediaserver/movies/events"))
                 {
                     var doc = JsonDocument.Parse(body!);
-                    MovieEventBatches.Add(JsonSerializer.Deserialize<List<MovieWatchEvent>>(doc.RootElement.GetProperty("events").GetRawText())!);
+                    var batch = JsonSerializer.Deserialize<List<MovieWatchEvent>>(doc.RootElement.GetProperty("events").GetRawText())!;
+                    MovieEventBatches.Add(batch);
                     MovieBatchAddNewMovies.Add(doc.RootElement.TryGetProperty("add_new_movies", out var add) ? add.GetBoolean() : (bool?)null);
-                    return Json(new { accepted = 1, ignored = 0 });
+                    return Json(new { accepted = batch.Count, ignored = 0 });
                 }
                 if (path.StartsWith("/api/integrations/v1/mediaserver/movies/library"))
                 {
@@ -121,8 +123,15 @@ namespace Feedrion.MediaServer.Core.Tests
         };
     }
 
-    public sealed class FakeAdapter : IMediaServerAdapter, IMovieAdapter
+    public sealed class FakeAdapter : IMediaServerAdapter, IMovieAdapter, ILibraryCopies
     {
+        public int Invalidations { get; private set; }
+
+        public IReadOnlyList<LibraryItem> EpisodeCopies(int tvdbEpisodeId) =>
+            Library.Where(i => i.TvdbEpisodeId == tvdbEpisodeId).ToList();
+
+        public void InvalidateIndex() => Invalidations++;
+
         // Films.
         public List<MovieLibraryItem> MovieLibrary { get; } = new List<MovieLibraryItem>();
         public List<MovieWatchEvent> MovieHistory { get; } = new List<MovieWatchEvent>();
