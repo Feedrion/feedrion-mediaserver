@@ -8,7 +8,7 @@ using Xunit;
 
 namespace Feedrion.MediaServer.Core.Tests
 {
-    public sealed class CoreTests : IDisposable
+    public sealed partial class CoreTests : IDisposable
     {
         private readonly string _dir = Path.Combine(Path.GetTempPath(), "feedrion-tests-" + Guid.NewGuid().ToString("N"));
         private readonly FakeFeedrion _api = new FakeFeedrion();

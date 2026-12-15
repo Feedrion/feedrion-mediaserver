@@ -67,9 +67,11 @@ namespace Feedrion.MediaServer.Core
         [JsonPropertyName("at")] public DateTimeOffset? At { get; set; }
         [JsonPropertyName("percent")] public double? Percent { get; set; }
 
-        /// <summary>The libraries the episode sits in, to hold the history
-        /// import to a link's choice. Never sent, never stored.</summary>
-        [JsonIgnore] public IReadOnlyList<string>? LibraryIds { get; set; }
+        /// <summary>The libraries the episode sits in, checked against the
+        /// link's choice again right before sending (the choice may change
+        /// while it waits). Kept with the queue on this server; NEVER sent:
+        /// <see cref="FeedrionClient"/> writes the contract's fields only.</summary>
+        [JsonPropertyName("library_ids")] public IReadOnlyList<string>? LibraryIds { get; set; }
 
         // The server's own names and numbers, for the local activity log
         // only. Never sent, never stored with the queue.
@@ -87,8 +89,16 @@ namespace Feedrion.MediaServer.Core
 
     public sealed class EventsResult
     {
-        [JsonPropertyName("accepted")] public int Accepted { get; set; }
-        [JsonPropertyName("ignored")] public int Ignored { get; set; }
+        // Nullable: a count the answer left out is not a zero.
+        [JsonPropertyName("accepted")] public int? Accepted { get; set; }
+        [JsonPropertyName("ignored")] public int? Ignored { get; set; }
+
+        /// <summary>Whether Feedrion accounted for every one of [sent] events
+        /// (each accepted or ignored): only then are they off the queue.</summary>
+        public static bool Acknowledges(EventsResult? result, int sent) =>
+            result != null && result.Accepted.HasValue && result.Ignored.HasValue
+            && result.Accepted.Value >= 0 && result.Ignored.Value >= 0
+            && (long)result.Accepted.Value + result.Ignored.Value == sent;
     }
 
     /// <summary>One episode the server holds. The server's own ids make the link
@@ -196,6 +206,23 @@ namespace Feedrion.MediaServer.Core
             return null;
         }
 
+        /// <summary>Whether two sets of ids name the same film: one id in
+        /// common, and none of the same kind that disagrees (an IMDb-only
+        /// event, then the same film with its TheTVDB id too, is one film;
+        /// two different IMDb ids are two films whatever else they share).</summary>
+        public static bool SameFilm(int? tvdbA, string? imdbA, string? tmdbA, int? tvdbB, string? imdbB, string? tmdbB)
+        {
+            var tA = tvdbA.HasValue && tvdbA.Value > 0 ? tvdbA : null;
+            var tB = tvdbB.HasValue && tvdbB.Value > 0 ? tvdbB : null;
+            var iA = string.IsNullOrEmpty(imdbA) ? null : imdbA!.ToLowerInvariant();
+            var iB = string.IsNullOrEmpty(imdbB) ? null : imdbB!.ToLowerInvariant();
+            var dA = string.IsNullOrEmpty(tmdbA) ? null : tmdbA;
+            var dB = string.IsNullOrEmpty(tmdbB) ? null : tmdbB;
+            if ((tA != null && tB != null && tA != tB) || (iA != null && iB != null && iA != iB)
+                || (dA != null && dB != null && dA != dB)) return false;
+            return (tA != null && tA == tB) || (iA != null && iA == iB) || (dA != null && dA == dB);
+        }
+
         /// <summary>Every key the film answers to: a watch pulled by one id may
         /// come back from the server under another.</summary>
         public static IEnumerable<string> AllKeys(int? tvdb, string? imdb, string? tmdb)
@@ -216,8 +243,9 @@ namespace Feedrion.MediaServer.Core
         [JsonPropertyName("at")] public DateTimeOffset? At { get; set; }
         [JsonPropertyName("percent")] public double? Percent { get; set; }
 
-        /// <summary>The libraries the film sits in. Never sent, never stored.</summary>
-        [JsonIgnore] public IReadOnlyList<string>? LibraryIds { get; set; }
+        /// <summary>The libraries the film sits in: kept with the queue on this
+        /// server, never sent (see <see cref="WatchEvent.LibraryIds"/>).</summary>
+        [JsonPropertyName("library_ids")] public IReadOnlyList<string>? LibraryIds { get; set; }
 
         /// <summary>The server's own title, for the local activity log only.</summary>
         [JsonIgnore] public string? Name { get; set; }
