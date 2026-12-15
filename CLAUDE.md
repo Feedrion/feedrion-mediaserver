@@ -16,6 +16,15 @@ message and comment as if it already were.
   repository must run on GitHub-hosted runners (a PR from anyone would run on
   a self-hosted one). See `docs/PUBLISHING.md`.
 
+## Audits and code reviews
+Never commit, push, or open a pull request or issue containing a code audit or
+review report (a `CODE_REVIEW.md`, an audit branch, a PR body or comment that
+lists unfixed defects, reproduction tests for them) without the owner's
+explicit authorization for that publication. The repository is public: an
+audit published before its fixes lists the weaknesses for anyone. Keep such a
+report outside the repository and hand it to the owner; ship the fixes, with
+their tests, in ordinary commits.
+
 ## Layout
 - `src/Feedrion.MediaServer.Core` — netstandard2.0, no server reference.
   `FeedrionClient` (API, token rotation), `LinkStore` (one JSON file per linked
