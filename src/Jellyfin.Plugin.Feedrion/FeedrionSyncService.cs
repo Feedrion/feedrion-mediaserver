@@ -1,6 +1,4 @@
 using System;
-using System.Collections.Concurrent;
-using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Feedrion.MediaServer.Core;
@@ -17,22 +15,12 @@ namespace Jellyfin.Plugin.Feedrion
     /// <summary>Listens to Jellyfin and runs the sync loop.</summary>
     public sealed class FeedrionSyncService : BackgroundService
     {
-        // A library scan raises one event per episode: they are gathered and
-        // handed to the engine in one go, not saved one by one.
-        private static readonly TimeSpan LibraryFlushEvery = TimeSpan.FromSeconds(30);
-        // A playback that just stopped is sent within this, not at the next pass.
-        private static readonly TimeSpan Debounce = TimeSpan.FromSeconds(10);
-
         private readonly SyncEngine _engine;
         private readonly JellyfinAdapter _adapter;
         private readonly ISessionManager _sessions;
         private readonly IUserDataManager _userData;
         private readonly ILibraryManager _library;
         private readonly ILogger<FeedrionSyncService> _logger;
-        private readonly ConcurrentDictionary<int, LibraryItem> _added = new ConcurrentDictionary<int, LibraryItem>();
-        private readonly ConcurrentDictionary<int, byte> _removed = new ConcurrentDictionary<int, byte>();
-        private readonly ConcurrentDictionary<string, MovieLibraryItem> _addedMovies = new ConcurrentDictionary<string, MovieLibraryItem>();
-        private readonly ConcurrentDictionary<string, byte> _removedMovies = new ConcurrentDictionary<string, byte>();
 
         public FeedrionSyncService(
             SyncEngine engine, JellyfinAdapter adapter, ISessionManager sessions, IUserDataManager userData,
@@ -61,37 +49,24 @@ namespace Jellyfin.Plugin.Feedrion
             _userData.UserDataSaved -= OnUserDataSaved;
             _library.ItemAdded -= OnItemAdded;
             _library.ItemRemoved -= OnItemRemoved;
+            try
+            {
+                // What a scan reported and the loop has not handed over yet
+                // is saved in the queues, not lost with the process.
+                _engine.FlushLibraryChanges();
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning(e, "Feedrion: could not save the last library changes");
+            }
             return base.StopAsync(cancellationToken);
         }
 
-        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-        {
-            // Let the server finish starting before the first pass.
-            await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken).ConfigureAwait(false);
-            var lastLibraryFlush = DateTimeOffset.UtcNow;
-            while (!stoppingToken.IsCancellationRequested)
-            {
-                try
-                {
-                    FlushLibrary();
-                    lastLibraryFlush = DateTimeOffset.UtcNow;
-                    await _engine.RunOnceAsync(stoppingToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-                {
-                    return;
-                }
-                catch (Exception e)
-                {
-                    _logger.LogWarning(e, "Feedrion: sync pass failed");
-                }
-                var interval = TimeSpan.FromMinutes(Math.Max(5, Plugin.Instance?.Configuration.SyncIntervalMinutes ?? 15));
-                var woken = await _engine.WaitForWorkAsync(interval, stoppingToken).ConfigureAwait(false);
-                if (woken) await Task.Delay(Debounce, stoppingToken).ConfigureAwait(false);
-                if (!woken && DateTimeOffset.UtcNow - lastLibraryFlush < LibraryFlushEvery)
-                    await Task.Delay(LibraryFlushEvery, stoppingToken).ConfigureAwait(false);
-            }
-        }
+        protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
+            _engine.RunLoopAsync(
+                () => TimeSpan.FromMinutes(Math.Max(5, Plugin.Instance?.Configuration.SyncIntervalMinutes ?? 15)),
+                e => _logger.LogWarning(e, "Feedrion: sync pass failed"),
+                stoppingToken);
 
         private void OnPlaybackStopped(object? sender, PlaybackStopEventArgs e)
         {
@@ -174,8 +149,7 @@ namespace Jellyfin.Plugin.Feedrion
                 {
                     var film = _adapter.MovieItem(e.Item);
                     if (film == null) return;
-                    _removedMovies.TryRemove(film.ItemId, out _);
-                    _addedMovies[film.ItemId] = film;
+                    _engine.NoteMovieAdded(film);
                 }
                 catch (Exception ex)
                 {
@@ -194,41 +168,19 @@ namespace Jellyfin.Plugin.Feedrion
                 return;
             }
             if (item == null) return;
-            _removed.TryRemove(item.TvdbEpisodeId, out _);
-            _added[item.TvdbEpisodeId] = item;
+            _engine.NoteEpisodeAdded(item);
         }
 
         private void OnItemRemoved(object? sender, ItemChangeEventArgs e)
         {
             if (e.Item is Movie)
             {
-                var itemId = e.Item.Id.ToString("N", System.Globalization.CultureInfo.InvariantCulture);
-                _addedMovies.TryRemove(itemId, out _);
-                _removedMovies[itemId] = 0;
+                _engine.NoteMovieRemoved(e.Item.Id.ToString("N", System.Globalization.CultureInfo.InvariantCulture));
                 return;
             }
             var reference = JellyfinAdapter.ToRef(e.Item);
             if (reference?.TvdbEpisodeId == null) return;
-            _added.TryRemove(reference.TvdbEpisodeId.Value, out _);
-            _removed[reference.TvdbEpisodeId.Value] = 0;
-        }
-
-        private void FlushLibrary()
-        {
-            var added = new List<LibraryItem>();
-            foreach (var key in _added.Keys)
-                if (_added.TryRemove(key, out var item)) added.Add(item);
-            var removed = new List<int>();
-            foreach (var key in _removed.Keys)
-                if (_removed.TryRemove(key, out _)) removed.Add(key);
-            _engine.RecordLibraryChange(added, removed);
-            var addedMovies = new List<MovieLibraryItem>();
-            foreach (var key in _addedMovies.Keys)
-                if (_addedMovies.TryRemove(key, out var film)) addedMovies.Add(film);
-            var removedMovies = new List<string>();
-            foreach (var key in _removedMovies.Keys)
-                if (_removedMovies.TryRemove(key, out _)) removedMovies.Add(key);
-            _engine.RecordMovieLibraryChange(addedMovies, removedMovies);
+            _engine.NoteEpisodeRemoved(reference.TvdbEpisodeId.Value);
         }
     }
 }

@@ -20,6 +20,11 @@ define(['loading', 'emby-input', 'emby-button', 'emby-select'], function (loadin
 
     return function (view) {
         var timer = null;
+        // Bumped when the page is left or a new refresh starts: an answer
+        // that comes back later belongs to nobody and is dropped.
+        var generation = 0;
+        var visible = false;
+        var apiHost = null;
         var links = [];
         var libraries = [];
         var series = [];
@@ -56,6 +61,21 @@ define(['loading', 'emby-input', 'emby-button', 'emby-select'], function (loadin
 
         function call(method, path) {
             return request(method, path).catch(function () { return null; });
+        }
+
+        // The pairing link comes from Feedrion: shown only when it is an https
+        // address of Feedrion (or of the API address set below, for a test API).
+        function safePairingUrl(url) {
+            try {
+                var u = new URL(url);
+                if (u.protocol !== 'https:') return null;
+                var host = u.hostname.toLowerCase();
+                var known = host === 'feedrion.com' || /\.feedrion\.com$/.test(host)
+                    || (apiHost && (host === apiHost || apiHost.slice(-host.length - 1) === '.' + host));
+                return known ? u.href : null;
+            } catch (e) {
+                return null;
+            }
         }
 
         function button(text, onClick) {
@@ -215,7 +235,7 @@ define(['loading', 'emby-input', 'emby-button', 'emby-select'], function (loadin
                 body.style.flex = '1';
                 body.appendChild(el('div', pick(l, 'userName') || userId, 'listItemBodyText'));
                 body.appendChild(el('div', statusText(l), 'secondary listItemBodyText'));
-                var url = pick(l, 'pairingUrl');
+                var url = safePairingUrl(pick(l, 'pairingUrl'));
                 if (url) {
                     var a = el('a', url);
                     a.href = url;
@@ -233,15 +253,21 @@ define(['loading', 'emby-input', 'emby-button', 'emby-select'], function (loadin
         }
 
         function refresh() {
+            if (!visible) return;
+            var mine = ++generation;
+            clearTimeout(timer);
+            timer = null;
             Promise.all([call('GET', 'Feedrion/Libraries'), call('GET', 'Feedrion/Links')]).then(function (both) {
-                libraries = both[0] || [];
-                links = both[1] || [];
+                // The page was left, or a newer refresh started: not ours to draw.
+                if (!visible || mine !== generation) return;
+                // A failed call keeps what is shown: an error is not an empty list.
+                if (both[0]) libraries = both[0];
+                if (both[1]) links = both[1];
                 renderLinks();
                 renderUserPicker();
                 // Not redrawn by the pairing poll: it would undo unsaved ticks.
                 if (optionsFor !== selectedUser) renderOptions();
-                var waiting = links.some(function (l) { return !!pick(l, 'pairingCode'); });
-                clearTimeout(timer);
+                var waiting = !both[1] || links.some(function (l) { return !!pick(l, 'pairingCode'); });
                 if (waiting) timer = setTimeout(refresh, 3000);
             });
         }
@@ -391,6 +417,7 @@ define(['loading', 'emby-input', 'emby-button', 'emby-select'], function (loadin
         // ── Wiring ───────────────────────────────────────────────────────────────
 
         view.addEventListener('viewshow', function () {
+            visible = true;
             var remembered = null;
             try { remembered = sessionStorage.getItem('feedrionTab'); } catch (e) { /* private window */ }
             showTab(remembered || 'options');
@@ -400,6 +427,7 @@ define(['loading', 'emby-input', 'emby-button', 'emby-select'], function (loadin
                 q('.txtPublicServerUrl').value = config.PublicServerUrl || '';
                 q('.txtSyncInterval').value = config.SyncIntervalMinutes || 15;
                 q('.txtApiBaseUrl').value = config.ApiBaseUrl || '';
+                try { apiHost = config.ApiBaseUrl ? new URL(config.ApiBaseUrl).hostname.toLowerCase() : null; } catch (e) { apiHost = null; }
                 ignored = (config.IgnoredTvdbSeriesIds || []).map(Number);
                 loading.hide();
                 call('GET', 'Feedrion/Series').then(function (list) {
@@ -411,7 +439,12 @@ define(['loading', 'emby-input', 'emby-button', 'emby-select'], function (loadin
             refresh();
         });
 
-        view.addEventListener('viewhide', function () { clearTimeout(timer); });
+        view.addEventListener('viewhide', function () {
+            visible = false;
+            generation++;
+            clearTimeout(timer);
+            timer = null;
+        });
 
         q('.feedrionOptionsUser').addEventListener('change', function () {
             selectedUser = this.value;

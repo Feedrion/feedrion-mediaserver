@@ -14,14 +14,14 @@ using MediaBrowser.Model.Entities;
 namespace Emby.Plugin.Feedrion
 {
     /// <summary>The engine's view of Emby. Only TheTVDB ids and Emby item ids leave.</summary>
-    public sealed class EmbyAdapter : IMediaServerAdapter, IMovieAdapter
+    public sealed class EmbyAdapter : IMediaServerAdapter, IMovieAdapter, ILibraryCopies
     {
         private readonly ILibraryManager _library;
         private readonly IUserManager _users;
         private readonly IUserDataManager _userData;
         private readonly IServerApplicationHost _host;
         private readonly object _gate = new object();
-        private Dictionary<string, LibraryItem>? _index;
+        private LibraryIndex? _index;
         private DateTimeOffset _indexedAt;
         // Which libraries a series sits in, for the live events (ten minutes
         // of staleness rather than a tree walk on every playback).
@@ -189,7 +189,7 @@ namespace Emby.Plugin.Feedrion
             }
             lock (_gate)
             {
-                _index = BuildIndex(items);
+                _index = LibraryIndex.Episodes(items);
                 _indexedAt = DateTimeOffset.UtcNow;
             }
             return items;
@@ -224,69 +224,72 @@ namespace Emby.Plugin.Feedrion
             return events.OrderBy(e => e.At ?? DateTimeOffset.MinValue).ToList();
         }
 
+        /// <summary>Mark played every copy of the episode that sits in a
+        /// library [covers] accepts, and return the first one marked. A copy
+        /// outside the link's libraries is never touched, even the only one.</summary>
         public LibraryItem? MarkPlayed(string serverUserId, RemoteWatch watch, Func<IReadOnlyList<string>?, bool> covers)
         {
             var user = FindUser(serverUserId);
             if (user == null) return null;
-            var held = Lookup(watch);
-            if (held == null || !covers(held.LibraryIds)
-                || !long.TryParse(held.ItemId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var itemId)) return null;
-            var item = _library.GetItemById(itemId);
-            if (item == null) return null;
+            var copies = Index().EpisodeCopies(watch.TvdbSeriesId, watch.TvdbEpisodeId, watch.Season, watch.Episode);
+            LibraryItem? first = null;
+            foreach (var held in LibraryIndex.Covered(copies, c => c.LibraryIds, covers))
+                if (MarkItem(user, held.ItemId, watch.WatchedAt) && first == null) first = held;
+            return first;
+        }
+
+        /// <summary>Set one item played for [user]; false when it is gone or
+        /// already played.</summary>
+        private bool MarkItem(User user, string itemId, DateTimeOffset watchedAt)
+        {
+            if (!long.TryParse(itemId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var id)) return false;
+            var item = _library.GetItemById(id);
+            if (item == null) return false;
             var data = _userData.GetUserData(user, item);
-            if (data == null || data.Played) return null;
+            if (data == null || data.Played) return false;
             data.Played = true;
             data.PlayCount = Math.Max(1, data.PlayCount);
-            data.LastPlayedDate = watch.WatchedAt;
+            data.LastPlayedDate = watchedAt;
             _userData.SaveUserData(user, item, data, UserDataSaveReason.TogglePlayed, CancellationToken.None);
-            return held;
+            return true;
         }
 
         public LibraryItem? Find(int tvdbSeriesId, int? tvdbEpisodeId, int? season, int? number)
         {
-            Dictionary<string, LibraryItem>? index;
+            LibraryIndex? index;
             lock (_gate) index = _index;
-            if (index == null) return null;
-            if (tvdbEpisodeId.HasValue && index.TryGetValue("e" + tvdbEpisodeId.Value, out var byId)) return byId;
-            if (season.HasValue && number.HasValue
-                && index.TryGetValue("s" + tvdbSeriesId + ":" + season + ":" + number, out var byNumber)) return byNumber;
-            return null;
+            return index?.EpisodeCopies(tvdbSeriesId, tvdbEpisodeId, season, number).FirstOrDefault();
         }
 
-        private LibraryItem? Lookup(RemoteWatch watch)
+        public IReadOnlyList<LibraryItem> EpisodeCopies(int tvdbEpisodeId) =>
+            Index().EpisodeCopies(0, tvdbEpisodeId, null, null);
+
+        /// <summary>The library changed: the next lookup lists it again (the
+        /// old listing still names things for the activity log meanwhile).</summary>
+        public void InvalidateIndex()
         {
-            Dictionary<string, LibraryItem>? index;
             lock (_gate)
             {
-                index = _index;
-                if (index == null || DateTimeOffset.UtcNow - _indexedAt > TimeSpan.FromMinutes(10)) index = null;
+                _indexedAt = DateTimeOffset.MinValue;
+                _movieIndexedAt = DateTimeOffset.MinValue;
             }
-            if (index == null)
-            {
-                ListLibraryEpisodes();
-                lock (_gate) index = _index;
-            }
-            if (index == null) return null;
-            if (index.TryGetValue("e" + watch.TvdbEpisodeId, out var byId)) return byId;
-            return index.TryGetValue("s" + watch.TvdbSeriesId + ":" + watch.Season + ":" + watch.Episode, out var byNumber)
-                ? byNumber : null;
         }
 
-        private static Dictionary<string, LibraryItem> BuildIndex(IEnumerable<LibraryItem> items)
+        /// <summary>The last listing; listed again when older than
+        /// <see cref="LibraryIndex.MaxAge"/> or after a library change.</summary>
+        private LibraryIndex Index()
         {
-            var index = new Dictionary<string, LibraryItem>(StringComparer.Ordinal);
-            foreach (var item in items)
+            lock (_gate)
             {
-                index["e" + item.TvdbEpisodeId] = item;
-                if (item.Season.HasValue && item.Number.HasValue)
-                    index["s" + item.TvdbSeriesId + ":" + item.Season + ":" + item.Number] = item;
+                if (_index != null && DateTimeOffset.UtcNow - _indexedAt <= LibraryIndex.MaxAge) return _index;
             }
-            return index;
+            ListLibraryEpisodes();
+            lock (_gate) return _index ?? LibraryIndex.Episodes(Array.Empty<LibraryItem>());
         }
 
         // ── Films ─────────────────────────────────────────────────────────────
 
-        private Dictionary<string, MovieLibraryItem>? _movieIndex;
+        private LibraryIndex? _movieIndex;
         private DateTimeOffset _movieIndexedAt;
 
         /// <summary>A film's ids — TheTVDB, IMDb, TMDB, whichever Emby matched —
@@ -359,7 +362,7 @@ namespace Emby.Plugin.Feedrion
             }
             lock (_gate)
             {
-                _movieIndex = BuildMovieIndex(items);
+                _movieIndex = LibraryIndex.Movies(items);
                 _movieIndexedAt = DateTimeOffset.UtcNow;
             }
             return items;
@@ -393,46 +396,21 @@ namespace Emby.Plugin.Feedrion
         {
             var user = FindUser(serverUserId);
             if (user == null) return null;
-            var held = LookupMovie(watch);
-            if (held == null || !covers(held.LibraryIds)
-                || !long.TryParse(held.ItemId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var itemId)) return null;
-            var item = _library.GetItemById(itemId);
-            if (item == null) return null;
-            var data = _userData.GetUserData(user, item);
-            if (data == null || data.Played) return null;
-            data.Played = true;
-            data.PlayCount = Math.Max(1, data.PlayCount);
-            data.LastPlayedDate = watch.WatchedAt;
-            _userData.SaveUserData(user, item, data, UserDataSaveReason.TogglePlayed, CancellationToken.None);
-            return held;
+            var copies = MovieIndex().MovieCopies(watch.TvdbId, watch.ImdbId, watch.TmdbId);
+            MovieLibraryItem? first = null;
+            foreach (var held in LibraryIndex.Covered(copies, c => c.LibraryIds, covers))
+                if (MarkItem(user, held.ItemId, watch.WatchedAt) && first == null) first = held;
+            return first;
         }
 
-        private MovieLibraryItem? LookupMovie(RemoteMovieWatch watch)
+        private LibraryIndex MovieIndex()
         {
-            Dictionary<string, MovieLibraryItem>? index;
             lock (_gate)
             {
-                index = _movieIndex;
-                if (index == null || DateTimeOffset.UtcNow - _movieIndexedAt > TimeSpan.FromMinutes(10)) index = null;
+                if (_movieIndex != null && DateTimeOffset.UtcNow - _movieIndexedAt <= LibraryIndex.MaxAge) return _movieIndex;
             }
-            if (index == null)
-            {
-                ListLibraryMovies();
-                lock (_gate) index = _movieIndex;
-            }
-            if (index == null) return null;
-            foreach (var key in MovieIds.AllKeys(watch.TvdbId, watch.ImdbId, watch.TmdbId))
-                if (index.TryGetValue(key, out var found)) return found;
-            return null;
-        }
-
-        private static Dictionary<string, MovieLibraryItem> BuildMovieIndex(IEnumerable<MovieLibraryItem> items)
-        {
-            var index = new Dictionary<string, MovieLibraryItem>(StringComparer.Ordinal);
-            foreach (var item in items)
-                foreach (var key in MovieIds.AllKeys(item.TvdbId, item.ImdbId, item.TmdbId))
-                    index[key] = item;
-            return index;
+            ListLibraryMovies();
+            lock (_gate) return _movieIndex ?? LibraryIndex.Movies(Array.Empty<MovieLibraryItem>());
         }
 
         public User? FindUser(string serverUserId) =>
