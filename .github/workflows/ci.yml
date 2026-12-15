@@ -30,6 +30,7 @@ jobs:
       - run: dotnet restore Feedrion.MediaServer.slnx
       - run: dotnet build Feedrion.MediaServer.slnx -c Release --no-restore -nologo
       - run: dotnet test tests/Feedrion.MediaServer.Core.Tests -c Release --no-build -nologo
+      - run: python3 -m unittest discover -s tests/scripts
       - name: Package (dry run)
         run: |
           dotnet publish src/Jellyfin.Plugin.Feedrion -c Release -o publish/jellyfin --no-build -nologo

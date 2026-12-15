@@ -24,6 +24,7 @@ import hashlib
 import json
 import pathlib
 import re
+import xml.etree.ElementTree as ET
 import shutil
 import zipfile
 
@@ -47,11 +48,46 @@ def _digest(path: pathlib.Path, algo: str) -> str:
     return h.hexdigest()
 
 
+def _package_versions(csproj: pathlib.Path) -> dict[str, list[str]]:
+    """Every PackageReference of [csproj], by lower-cased package name: its
+    versions, whatever the order of the attributes or a <Version> child."""
+    try:
+        tree = ET.parse(csproj)
+    except ET.ParseError as e:
+        raise SystemExit(f"{csproj.name}: not readable XML ({e})")
+    found: dict[str, list[str]] = {}
+    for node in tree.iter():
+        if node.tag.rsplit("}", 1)[-1] != "PackageReference":
+            continue
+        name = node.get("Include") or node.get("Update")
+        if not name:
+            continue
+        version = node.get("Version")
+        if version is None:
+            child = next((c for c in node if c.tag.rsplit("}", 1)[-1] == "Version"), None)
+            version = child.text.strip() if child is not None and child.text else ""
+        found.setdefault(name.strip().lower(), []).append(version.strip())
+    return found
+
+
+def _major(version: str) -> int | None:
+    """The major of a plain or range version (« 8.0.6 », « [8.0,9.0) »);
+    None for anything not resolved here (an MSBuild property, a wildcard)."""
+    m = re.fullmatch(r"[\[(]?\s*(\d+)(\.\d+){0,3}\s*([,)\]].*)?", version)
+    return int(m.group(1)) if m else None
+
+
 def _jellyfin_abi(csproj: pathlib.Path) -> str:
-    match = re.search(r'Include="Jellyfin\.Controller"\s+Version="([0-9.]+)"', csproj.read_text())
-    if not match:
+    refs = _package_versions(csproj)
+    controller = refs.get("jellyfin.controller") or []
+    model = refs.get("jellyfin.model") or []
+    if len(controller) != 1 or not re.fullmatch(r"[0-9.]+", controller[0]):
         raise SystemExit("Jellyfin.Controller version not found in " + str(csproj))
-    parts = (match.group(1).split(".") + ["0", "0", "0"])[:4]
+    # Controller and Model are one ABI: a plugin built against two releases
+    # matches neither.
+    if model and model != controller:
+        raise SystemExit(f"{csproj.name}: Jellyfin.Model {model[0]} differs from Jellyfin.Controller {controller[0]}")
+    parts = (controller[0].split(".") + ["0", "0", "0"])[:4]
     return ".".join(parts)
 
 
@@ -60,13 +96,33 @@ def _jellyfin_abi(csproj: pathlib.Path) -> str:
 EMBY_MAX_STJ_MAJOR = 8
 
 
+def _too_new(where: str, version: str) -> SystemExit:
+    return SystemExit(
+        f"{where}: System.Text.Json {version} is newer than what Emby's .NET "
+        f"{EMBY_MAX_STJ_MAJOR} runtime provides; the plugin would not load"
+    )
+
+
 def _check_emby_references(csproj: pathlib.Path) -> None:
-    m = re.search(r'Include="System\.Text\.Json"\s+Version="(\d+)\.', csproj.read_text())
-    if m and int(m.group(1)) > EMBY_MAX_STJ_MAJOR:
-        raise SystemExit(
-            f"{csproj.name}: System.Text.Json {m.group(1)}.x is newer than what Emby's .NET "
-            f"{EMBY_MAX_STJ_MAJOR} runtime provides; the plugin would not load"
-        )
+    versions = _package_versions(csproj).get("system.text.json")
+    if not versions:
+        raise SystemExit(f"{csproj.name}: no System.Text.Json reference; the version compiled against must be pinned")
+    for version in versions:
+        major = _major(version)
+        if major is None:
+            raise SystemExit(f"{csproj.name}: System.Text.Json version « {version} » cannot be checked; pin a plain 8.x")
+        if major > EMBY_MAX_STJ_MAJOR:
+            raise _too_new(csproj.name, version)
+    # What the restore actually resolved, transitive references included.
+    assets = csproj.parent / "obj" / "project.assets.json"
+    if assets.is_file():
+        libraries = json.loads(assets.read_text(encoding="utf-8")).get("libraries", {})
+        for key in libraries:
+            name, _, version = key.partition("/")
+            if name.lower() == "system.text.json":
+                major = _major(version)
+                if major is None or major > EMBY_MAX_STJ_MAJOR:
+                    raise _too_new(assets.name, version)
 
 
 def main() -> None:

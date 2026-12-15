@@ -6,3 +6,4 @@ obj/
 artifacts/
 TestResults/
 *.swp
+__pycache__/

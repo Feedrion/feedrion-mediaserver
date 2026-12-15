@@ -28,7 +28,10 @@ their tests, in ordinary commits.
 ## Layout
 - `src/Feedrion.MediaServer.Core` — netstandard2.0, no server reference.
   `FeedrionClient` (API, token rotation), `LinkStore` (one JSON file per linked
-  server user, atomic writes), `SyncEngine` (the pass), `Scrobble`.
+  server user, atomic writes through `AtomicFile`), `SyncEngine` (the pass;
+  `SyncEngine.Loop.cs`: the library-change buffer and the background loop
+  both plugins run), `LibraryIndex` (every copy of an episode or film, for
+  both adapters), `Scrobble`.
   Compiled INTO each plugin (`<Compile Include=…>`), never shipped as its own
   DLL: a plugin is one assembly.
 - `src/Jellyfin.Plugin.Feedrion` — Jellyfin 12.x, net10.0.
@@ -46,7 +49,10 @@ their tests, in ordinary commits.
   `LinkState.LibraryIds`, null = every library). A choice of libraries filters
   everything: history import, live events, inventory, and the reverse
   `MarkPlayed`. With a choice made, an episode whose library is unknown is
-  left out. A change resets `ImportDone` and `LibraryFullAt`.
+  left out. A change resets `ImportDone` and `LibraryFullAt`. Queued events
+  keep their libraries on disk (`library_ids`, never sent: `FeedrionClient`
+  writes the contract's fields only) and are checked against the choice
+  again right before sending; one whose library is unknown waits.
 - **Films follow the episodes' rules, on their own queue** (`SyncEngine.Movies.cs`,
   `IMovieAdapter` — a separate interface so an adapter without films still
   compiles). A film carries whichever of TheTVDB / IMDb / TMDB ids it has (at
@@ -81,7 +87,18 @@ their tests, in ordinary commits.
   one the server already reset to 0, and the watch was then never sent.
 - **Echo suppression**: a watch pulled from Feedrion and marked played here
   must not be sent back (5-minute window, set BEFORE touching the server).
-- **The last event about an episode wins** in the queue; the queue is bounded.
+- **The last event about an episode wins** in the queue; the queue is bounded
+  (`EnqueueAll`, linear: a history import is one call). A film that gains an
+  id is the same film (`MovieIds.SameFilm`). The library deltas are bounded
+  too, departures included: past the bound, a full inventory instead.
+- **A link removed is removed**: `LinkStore.Save` refuses an instance it no
+  longer holds (`Detached`), so a pass or a pairing attempt running during
+  an unlink never writes it back, tokens included.
+- **Nothing leaves a queue without its acknowledgement**: an events answer
+  must count every event (`accepted` + `ignored` = batch size), else the batch
+  stays and the pass reports `events_not_acknowledged`. A full inventory
+  acknowledges only the deltas queued before its listing; a watch page with
+  a `MarkPlayed` failure keeps its cursor (`mark_played_failed`).
 - **A 401 after one refresh means revoked**: forget the tokens, keep the link
   row so the admin page can say so.
 - **https only** for the API address; plain http is refused.
@@ -93,5 +110,6 @@ their tests, in ordinary commits.
   there are additive; this client must tolerate unknown fields.
 
 ## Before pushing
-`dotnet build Feedrion.MediaServer.slnx` (warnings are errors) and
-`dotnet test tests/Feedrion.MediaServer.Core.Tests`.
+`dotnet build Feedrion.MediaServer.slnx` (warnings are errors),
+`dotnet test tests/Feedrion.MediaServer.Core.Tests` and
+`python3 -m unittest discover -s tests/scripts`.
